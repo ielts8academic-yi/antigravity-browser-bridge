@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Antigravity Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="" class="logo" />
+      <div>
+        <h1>Antigravity Bridge</h1>
+        <p class="subtitle">Cloudflare Workers Relay</p>
+      </div>
+    </div>
+    <span id="statusBadge" class="badge disconnected">Offline</span>
+  </header>
+
+  <div id="errorBanner" class="error-banner hidden"></div>
+
+  <div class="quick-actions">
+    <button id="connectToggleBtn" class="btn primary">Connect</button>
+    <button id="pauseBtn" class="btn secondary">Pause</button>
+    <button id="detachBtn" class="btn ghost" title="Dismiss Chrome debugging bar">Detach</button>
+  </div>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="setup">Relay</button>
+    <button class="tab" data-tab="safety">Safety</button>
+    <button class="tab" data-tab="activity">Activity</button>
+    <button class="tab" data-tab="share">Share</button>
+  </nav>
+
+  <main class="content">
+    <section id="tab-setup" class="panel active">
+      <label class="field">
+        <span>Relay URL</span>
+        <input id="relayUrl" type="url" placeholder="https://your-bridge.workers.dev" spellcheck="false" />
+      </label>
+
+      <label class="field">
+        <span>Secret Token (<code>RELAY_TOKEN</code>)</span>
+        <div class="secret-row">
+          <input id="token" type="password" placeholder="Paste your relay secret" spellcheck="false" />
+          <button id="toggleTokenBtn" class="icon-btn" type="button" title="Show/Hide token">Show</button>
+        </div>
+      </label>
+
+      <label class="field">
+        <span>Room Name <small>(optional: e.g. chrome, brave)</small></span>
+        <input id="room" type="text" placeholder="default" spellcheck="false" />
+      </label>
+
+      <div class="row-actions">
+        <button id="saveConnectBtn" class="btn primary">Save &amp; Connect</button>
+        <button id="testBtn" class="btn secondary">Test</button>
+      </div>
+      <p id="testResult" class="hint"></p>
+    </section>
+
+    <section id="tab-safety" class="panel">
+      <label class="field">
+        <span>Blocked Domains / URL Prefixes <small>(one per line)</small></span>
+        <textarea id="denylist" rows="5" spellcheck="false" placeholder="accounts.google.com&#10;https://corp.example.com/admin&#10;file://&#10;chrome://&#10;brave://"></textarea>
+      </label>
+
+      <label class="toggle-row">
+        <div>
+          <strong>Allow arbitrary JS eval</strong>
+          <small>Lets agents run custom scripts via <code>browser_eval_js</code></small>
+        </div>
+        <input id="allowEval" type="checkbox" />
+      </label>
+
+      <label class="toggle-row">
+        <div>
+          <strong>Auto-detach debugger</strong>
+          <small>Hide the debugging banner after 2 min idle</small>
+        </div>
+        <input id="autoDetach" type="checkbox" checked />
+      </label>
+
+      <button id="saveSafetyBtn" class="btn primary full">Save Safety Settings</button>
+      <p id="safetySaved" class="hint"></p>
+    </section>
+
+    <section id="tab-activity" class="panel">
+      <div class="activity-header">
+        <span>Recent agent actions</span>
+        <button id="clearLogBtn" class="link-btn">Clear</button>
+      </div>
+      <div id="activityList" class="activity-list">
+        <p class="empty">No commands yet.</p>
+      </div>
+    </section>
+
+    <section id="tab-share" class="panel">
+      <p class="hint" style="margin-top:0">
+        Connect <strong>any</strong> Antigravity account to this browser using your relay URL &amp; token (token placeholder shown below for safety).
+      </p>
+
+      <div class="copy-card">
+        <div class="copy-head">
+          <strong>Remote MCP Config</strong>
+          <button class="link-btn" data-copy="mcp">Copy</button>
+        </div>
+        <pre id="mcpSnippet"></pre>
+      </div>
+
+      <div class="copy-card">
+        <div class="copy-head">
+          <strong>CLI / Env Variables</strong>
+          <button class="link-btn" data-copy="env">Copy</button>
+        </div>
+        <pre id="envSnippet"></pre>
+      </div>
+
+      <div class="copy-card">
+        <div class="copy-head">
+          <strong>curl Status Check</strong>
+          <button class="link-btn" data-copy="curl">Copy</button>
+        </div>
+        <pre id="curlSnippet"></pre>
+      </div>
+      <p id="copyFeedback" class="hint"></p>
+    </section>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

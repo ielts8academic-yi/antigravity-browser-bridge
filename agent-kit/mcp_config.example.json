@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "my-browser": {
+      "serverUrl": "https://antigravity-browser-bridge.YOUR-SUBDOMAIN.workers.dev/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_RELAY_TOKEN"
+      }
+    }
+  }
+}

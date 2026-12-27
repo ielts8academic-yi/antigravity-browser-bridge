@@ -1,0 +1,144 @@
+# Antigravity Browser Bridge (Free Cloudflare Workers Relay)
+
+Connect your local **Chrome** or **Brave** browser to **any Antigravity account** (Web App, Desktop App, CLI, IDE — or any other MCP client) using your own **\$0, no-credit-card Cloudflare Workers + SQLite Durable Object** relay.
+
+Because **you** own the relay URL and secret token, it is **not tied to a single Antigravity account**. Use it across multiple Antigravity accounts, projects, or devices (use different `room` names like `chrome` and `brave` if you want both connected at once).
+
+## Detailed Documentation
+
+- **[Documentation Index](docs/INDEX.md)** — Reading paths and project file layout
+- **[Architecture & Design](docs/architecture.md)** — Sequence diagrams, WebSocket Hibernation, chunked PDF pipeline, and ref mapping
+- **[Setup & Deployment](docs/setup-and-deployment.md)** — Cloudflare free deploy, Chrome/Brave setup, multi-room, and connecting multiple Antigravity accounts
+- **[API, MCP & Tools Reference](docs/api-and-tools-reference.md)** — HTTP endpoints, WS frames/close codes, all 18 MCP tools, and CLI recipes
+- **[Security, Privacy & Limits](docs/security-and-limits.md)** — Token separation, denylist rules, DLP guidance, and exact hardcoded/free-tier limits
+- **[Troubleshooting & Operations](docs/troubleshooting.md)** — Symptom-to-fix table, PDF/React quirks, live logs, and upgrades
+
+---
+
+## What's Inside
+
+- `relay/` — Cloudflare Worker + SQLite Durable Object (`BridgeHub`) with:
+  - WebSocket Hibernation API + edge `ping`/`pong` auto-response (stays well within the Workers Free plan)
+  - Constant-time token verification (`RELAY_TOKEN`, plus optional separate `AGENT_TOKEN`)
+  - Chunked PDF/screenshot storage in SQLite (auto-expires after 30 minutes via alarm — no R2 / no credit card needed)
+  - Stateless **Streamable HTTP MCP server** at `/mcp` + REST API at `/api/*`
+- `extension/` — Zero-build-step Chrome/Brave **Manifest V3** extension:
+  - Browse & tab management (`list_tabs`, `open_tab`, `navigate`, `activate_tab`, `close_tab`)
+  - Page inspection with indexed element refs (`e1`, `e2`, ...) for reliable clicking/typing
+  - Real mouse clicks, keyboard typing/shortcuts, dropdowns, batch form filling via `chrome.debugger`
+  - Visible & full-page screenshots (`captureVisibleTab` fast path + CDP full-page)
+  - Authenticated PDF fetching (including portals behind SSO/cookies, embedded PDFs, and `blob:` PDFs)
+  - Popup UI with Connect/Pause/Detach controls, Domain Denylist, `eval_js` toggle (OFF by default), live Activity Log, and one-click Share snippets
+- `agent-kit/` — Portable multi-account tools:
+  - `bridge-cli.mjs` — Zero-dependency Node.js 22 CLI (works with Antigravity **Network Secrets** or env vars)
+  - `mcp-stdio.mjs` — Optional zero-dependency stdio MCP wrapper for local CLI/IDE use
+  - `mcp_config.example.json` — Ready-to-edit Streamable HTTP MCP config
+  - `my-browser-bridge/` — Ready-to-upload **Antigravity Skill** (`SKILL.md` + `scripts/bridge-cli.mjs`)
+
+---
+
+## Step 1: Deploy the Free Cloudflare Worker Relay (~2 minutes)
+
+Requirements: a free Cloudflare account (**no credit card required**).
+
+- **Zero-CLI option (recommended if you can't install CLIs locally):** Push `relay/` to a private GitHub repo, then in the Cloudflare Dashboard go to **Workers & Pages → Create → Workers → Connect to Git**, select the repo (Root directory: `relay`), deploy, and add `RELAY_TOKEN` (and optional `AGENT_TOKEN`) under **Settings → Variables and Secrets**.
+- **CLI option (if you have Node.js on any machine/Codespace):**
+
+```bash
+cd relay
+npm install
+npx wrangler login
+npx wrangler deploy
+openssl rand -hex 24
+npx wrangler secret put RELAY_TOKEN
+npx wrangler secret put AGENT_TOKEN # optional separate agent token
+```
+
+Note your deployed URL: `https://antigravity-browser-bridge.<your-subdomain>.workers.dev`
+
+> **Tip:** Both `relay/` and `wrangler.jsonc` use `new_sqlite_classes` (SQLite-backed Durable Objects) and **never** use R2, keeping everything 100% on Cloudflare's free plan.
+
+---
+
+## Step 2: Load the Extension in Chrome or Brave
+
+1. Open `chrome://extensions` (or `brave://extensions`).
+2. Turn on **Developer mode** (top-right toggle).
+3. Click **Load unpacked** and select the `extension/` folder.
+4. Pin **Antigravity Browser Bridge** to your toolbar and open the popup.
+5. In the **Relay** tab, enter:
+   - **Relay URL:** `https://antigravity-browser-bridge.<your-subdomain>.workers.dev`
+   - **Secret Token:** your `RELAY_TOKEN`
+   - **Room Name:** leave `default` (or use `chrome` / `brave` to connect multiple browsers)
+6. Click **Save & Connect**. The badge should turn green (**ON** / **Connected**).
+
+> If your company's browser policy disables **Developer mode** or **Load unpacked**, IT blocks custom extensions at the browser level and this cannot be installed on that managed profile.
+
+---
+
+## Step 3: Use It From Antigravity Web App (or Any Account)
+
+### Option A — Antigravity Web App (`antigravity.google.com` Remote Agents)
+1. Install the `my-browser-bridge` skill:
+   - **Personal skill:** Open **Plugins → Skills → + (Add Skill)** and upload `my-browser-bridge-skill.zip` (or `agent-kit/my-browser-bridge/`).
+   - **Or repo skill:** Commit `agent-kit/my-browser-bridge/` to `.agents/skills/my-browser-bridge/` in your attached GitHub repo.
+2. Add your relay settings under **Settings → Environments** (or **Project Settings → Environment**):
+   - **Environment variable:** `BRIDGE_URL` = `https://antigravity-browser-bridge.<your-subdomain>.workers.dev` (plus optional `BRIDGE_ROOM`)
+   - **Network secret (recommended — hidden from the VM):** Add a host-scoped secret for `antigravity-browser-bridge.<your-subdomain>.workers.dev` injecting header `Authorization: Bearer <AGENT_TOKEN_OR_RELAY_TOKEN>`.
+   - *(Or set `BRIDGE_TOKEN` as an environment variable if you prefer.)*
+3. Ask Antigravity to inspect your open tab, click buttons, fill a form, take a screenshot, or download & analyze a PDF.
+
+### Option B — Remote Streamable HTTP MCP (Local Antigravity App / CLI / IDE only)
+Open the extension popup's **Share** tab and copy the **Remote MCP Config** snippet (replacing `YOUR_RELAY_TOKEN` with your `AGENT_TOKEN` or `RELAY_TOKEN`):
+
+```json
+{
+  "mcpServers": {
+    "my-browser": {
+      "serverUrl": "https://antigravity-browser-bridge.<your-subdomain>.workers.dev/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_RELAY_TOKEN"
+      }
+    }
+  }
+}
+```
+
+Add it in local Antigravity App under **Plugins → Installed → MCP Servers → Add MCP Server → + Custom** (or `~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`).
+
+### Option C — Local stdio MCP (`mcp-stdio.mjs`)
+If you run Antigravity CLI/App/IDE locally and prefer stdio:
+
+```json
+{
+  "mcpServers": {
+    "my-browser": {
+      "command": "node",
+      "args": ["/path/to/agent-kit/mcp-stdio.mjs"],
+      "env": {
+        "BRIDGE_URL": "https://antigravity-browser-bridge.<your-subdomain>.workers.dev",
+        "BRIDGE_TOKEN": "YOUR_RELAY_TOKEN",
+        "BRIDGE_ROOM": "default"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Multi-Browser Rooms (Chrome + Brave at the Same Time)
+
+Set Room Name to `chrome` in Chrome and `brave` in Brave. Then set `BRIDGE_ROOM=brave` in env vars (or append `?room=chrome` / `?room=brave` to `/mcp`).
+
+---
+
+## Safety & Privacy Controls
+
+- **Domain & URL Prefix Denylist** (in the **Safety** tab): Defaults block `accounts.google.com`, `myaccount.google.com`, `chrome://`, `brave://`, `chrome-extension://`, `edge://`, and `file://`. Supports bare domains, full URLs (`https://host/path`), `host/path` prefixes, scheme prefixes, and `*` wildcards. Blocked tabs are redacted in `list_tabs` / `status` and re-checked after HTTP redirects.
+- **Strict PDF verification:** `fetch_pdf` verifies `%PDF` magic bytes and re-checks the denylist after redirects, refusing to upload non-PDF pages or arbitrary local files.
+- **Pause button:** Instantly blocks all agent actions while keeping the socket alive.
+- **Arbitrary JS (`eval_js`):** Disabled by default; enable explicitly in the **Safety** tab only if needed.
+- **MV3-resilient debugger auto-detach:** Tracks attached tabs in session storage and uses `chrome.alarms` (2 min idle) so the yellow debugging bar clears reliably even after service worker restarts.
+- **Auto-expiring PDFs/blobs:** Uploaded binary chunks are stored temporarily in DO SQLite and automatically purged after **30 minutes** (or deleted immediately after download).
+- **Company policy:** Only browse/extract pages and PDFs your organization permits sharing through a cloud relay and cloud AI.

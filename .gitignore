@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+dist/
+bundles/
+*.zip
+.DS_Store
+*.log
