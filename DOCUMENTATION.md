@@ -570,8 +570,9 @@ You can deploy the free Cloudflare Worker **without installing any CLI on your P
 4. Once deployed, note your live URL:
    `https://antigravity-browser-bridge.<your-subdomain>.workers.dev`
 5. Go to **Worker → Settings → Variables and Secrets → Add**:
-   - Add a **Secret** named `RELAY_TOKEN` (paste a strong random 48-char hex string).
-   - *(Recommended)* Add a second **Secret** named `AGENT_TOKEN` (different random string) so you can rotate or revoke agent access without reconfiguring Chrome/Brave.
+   - Add **`RELAY_TOKEN`** with **Type = Secret** *(encrypted — never plain Text, which Wrangler treats as non-secret)* and paste a strong random 48-char hex string.
+   - *(Recommended)* Add **`AGENT_TOKEN`** with **Type = Secret** (different random string) so you can rotate or revoke agent access without reconfiguring Chrome/Brave.
+   - *(Safety belt: `relay/wrangler.jsonc` also sets `"keep_vars": true` so future Git deploys preserve Dashboard variables.)*
 
 ### Option 1B — Deploy Once via Wrangler CLI
 
@@ -1141,7 +1142,7 @@ Quick fixes for the most common issues during deployment, extension pairing, aut
 | `Developer mode` / `Load unpacked` disabled | Company Chrome/Brave policy blocks unpacked extensions | Check `chrome://policy` or `brave://policy`. If IT enforces `ExtensionInstallBlocklist` or disables Developer Mode, you cannot install custom extensions on that profile. |
 | Popup badge red `!` (`Auth Error`) / WS close `4001` | Extension token doesn't match `RELAY_TOKEN` on Cloudflare | Verify `RELAY_TOKEN` (not `AGENT_TOKEN` if you set both). Re-run `npx wrangler secret put RELAY_TOKEN` if forgotten, then click **Save & Connect**. |
 | `HTTP 401 Unauthorized` from MCP/CLI | Wrong/missing bearer token, or sent `RELAY_TOKEN` when `AGENT_TOKEN` is set | Check header `Authorization: Bearer <TOKEN>`. If `AGENT_TOKEN` is configured on Cloudflare, agents must use `AGENT_TOKEN`. |
-| `HTTP 503: Relay secret RELAY_TOKEN is not configured` | Deployed Worker without setting secrets | Run `npx wrangler secret put RELAY_TOKEN` inside `relay/`. |
+| `HTTP 503: Relay secret RELAY_TOKEN is not configured` (or `/health` shows `"configured": false`) | Deployed Worker without secrets, or previous variables were saved as plain `Text` instead of encrypted `Secret` before `keep_vars: true` was enabled | In Cloudflare Dashboard → **Worker → Settings → Variables and Secrets → Add**, set `RELAY_TOKEN` (and `AGENT_TOKEN`) with **Type = Secret** (not plain Text), or run `npx wrangler secret put RELAY_TOKEN`. `relay/wrangler.jsonc` sets `"keep_vars": true` from `v1.1.0` onward. |
 | `HTTP 503: No browser extension connected to this room` | Extension offline, wrong room name, or laptop asleep | Open popup → confirm badge is green `ON` and Room Name matches `?room=` / `BRIDGE_ROOM`. |
 | `HTTP 504: Timed out waiting for browser action` | Heavy page, slow PDF download, or Chrome froze/closed mid-action | Retry with a larger `timeoutMs` (up to `120000` ms) or inspect the extension's **Activity** tab / service worker console. |
 | `Automation is currently paused` | Pause toggle is active in popup | Click **Resume** in the extension popup. |

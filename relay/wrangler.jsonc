@@ -3,6 +3,7 @@
   "name": "antigravity-browser-bridge",
   "main": "src/index.ts",
   "compatibility_date": "2026-06-01",
+  "keep_vars": true,
   "durable_objects": {
     "bindings": [
       {

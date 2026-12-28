@@ -24,8 +24,9 @@ You can deploy the free Cloudflare Worker **without installing any CLI on your P
 4. Once deployed, note your live URL:
    `https://antigravity-browser-bridge.<your-subdomain>.workers.dev`
 5. Go to **Worker → Settings → Variables and Secrets → Add**:
-   - Add a **Secret** named `RELAY_TOKEN` (paste a strong random 48-char hex string).
-   - *(Recommended)* Add a second **Secret** named `AGENT_TOKEN` (different random string) so you can rotate or revoke agent access without reconfiguring Chrome/Brave.
+   - Add **`RELAY_TOKEN`** with **Type = Secret** *(encrypted — never plain Text, which Wrangler treats as non-secret)* and paste a strong random 48-char hex string.
+   - *(Recommended)* Add **`AGENT_TOKEN`** with **Type = Secret** (different random string) so you can rotate or revoke agent access without reconfiguring Chrome/Brave.
+   - *(Safety belt: `relay/wrangler.jsonc` also sets `"keep_vars": true` so future Git deploys preserve Dashboard variables.)*
 
 ### Option 1B — Deploy Once via Wrangler CLI
 
