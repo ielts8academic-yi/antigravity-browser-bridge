@@ -5,12 +5,24 @@ export interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
+const GROUP_COLOR_ENUM = [
+  "grey",
+  "blue",
+  "red",
+  "yellow",
+  "green",
+  "pink",
+  "purple",
+  "cyan",
+  "orange",
+];
+
 export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "browser_status",
     action: "get_status",
     description:
-      "Check whether the user's Chrome/Brave extension is connected to the relay and get browser/active-tab metadata.",
+      "Check whether the user's Chrome/Brave extension is connected to the relay and get browser, active-tab, tab-group, and visual-cursor status.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -20,7 +32,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "browser_list_tabs",
     action: "list_tabs",
-    description: "List all open tabs in the connected Chrome/Brave browser.",
+    description: "List all open tabs (including groupId) and tab groups in the connected Chrome/Brave browser.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -30,13 +42,27 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "browser_open_tab",
     action: "open_tab",
-    description: "Open a URL in a new tab and optionally wait for it to finish loading.",
+    description:
+      "Open a URL in a new tab (auto-grouped into the Antigravity tab group by default, or into an optional named task group) and optionally wait for it to finish loading.",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "Full http:// or https:// URL to open." },
         active: { type: "boolean", description: "Bring the new tab to the front (default true)." },
         waitForLoad: { type: "boolean", description: "Wait until loading completes (default true)." },
+        group: {
+          type: "boolean",
+          description: "Auto-group this tab when Auto-Group is enabled (default true; pass false to opt out).",
+        },
+        groupTitle: {
+          type: "string",
+          description: "Optional task-specific tab group name override (e.g. 'Research', max 32 chars).",
+        },
+        groupColor: {
+          type: "string",
+          enum: GROUP_COLOR_ENUM,
+          description: "Optional tab group color override.",
+        },
       },
       required: ["url"],
     },
@@ -51,8 +77,53 @@ export const MCP_TOOLS: McpToolDef[] = [
         url: { type: "string", description: "Destination URL." },
         tabId: { type: "number", description: "Target tab ID (omit for active tab)." },
         waitForLoad: { type: "boolean", description: "Wait for load complete (default true)." },
+        group: { type: "boolean", description: "Pass false to skip auto-grouping this tab." },
+        groupTitle: { type: "string", description: "Optional task-specific tab group name override." },
+        groupColor: { type: "string", enum: GROUP_COLOR_ENUM, description: "Optional tab group color override." },
       },
       required: ["url"],
+    },
+  },
+  {
+    name: "browser_group_tabs",
+    action: "group_tabs",
+    description:
+      "Group one or more unpinned tabs into a named/colored browser tab group, or rename/recolor/collapse an existing tab group.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tabIds: {
+          type: "array",
+          items: { type: "number" },
+          description: "List of tab IDs (in the same window) to group. Omit if updating an existing groupId.",
+        },
+        tabId: { type: "number", description: "Convenience single tab ID to group." },
+        groupId: { type: "number", description: "Existing tab group ID to add tabs to or update." },
+        title: { type: "string", description: "Group label shown on the tab strip (max 32 chars)." },
+        color: { type: "string", enum: GROUP_COLOR_ENUM, description: "Tab group color." },
+        collapsed: { type: "boolean", description: "Collapse (true) or expand (false) the tab group." },
+      },
+    },
+  },
+  {
+    name: "browser_ungroup_tabs",
+    action: "ungroup_tabs",
+    description:
+      "Remove specified tabs from their tab groups, or ungroup all tabs inside Antigravity-managed tab groups when tabIds is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tabIds: {
+          type: "array",
+          items: { type: "number" },
+          description: "Specific tab IDs to ungroup. Omit to ungroup Antigravity-managed groups.",
+        },
+        tabId: { type: "number", description: "Convenience single tab ID to ungroup." },
+        agentOnly: {
+          type: "boolean",
+          description: "When tabIds is omitted, only ungroup Antigravity-managed groups (default true).",
+        },
+      },
     },
   },
   {
@@ -101,7 +172,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     name: "browser_screenshot",
     action: "screenshot",
     description:
-      "Capture a screenshot of the active/specified tab (supports fullPage via Chrome debugger).",
+      "Capture a screenshot of the active/specified tab (auto-hides visual agent cursor overlay; supports fullPage via Chrome debugger).",
     inputSchema: {
       type: "object",
       properties: {
@@ -119,7 +190,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     name: "browser_click",
     action: "click",
     description:
-      "Perform a real mouse click using Chrome debugger on a ref (from browser_get_page_content), CSS selector, visible text, or (x, y) viewport coordinates.",
+      "Perform a real mouse click using Chrome debugger (with animated in-page visual agent cursor & focus highlight) on a ref (from browser_get_page_content), CSS selector, visible text, or (x, y) viewport coordinates.",
     inputSchema: {
       type: "object",
       properties: {
@@ -138,7 +209,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     name: "browser_type",
     action: "type_text",
     description:
-      "Focus an element (ref/selector) and type text using real keyboard events (works with React/Vue/Angular inputs). Optionally clear first or press Enter.",
+      "Focus an element (ref/selector) with visual focus highlight and type text using real keyboard events (works with React/Vue/Angular inputs). Optionally clear first or press Enter.",
     inputSchema: {
       type: "object",
       properties: {
@@ -271,7 +342,8 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "browser_detach_debugger",
     action: "detach_debugger",
-    description: "Detach the Chrome debugger from a tab (or all tabs) to hide the browser debugging banner.",
+    description:
+      "Detach the Chrome debugger from a tab (or all tabs) to hide both the browser debugging banner and the visual agent cursor overlay.",
     inputSchema: {
       type: "object",
       properties: {

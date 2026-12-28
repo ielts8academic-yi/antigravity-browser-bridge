@@ -139,3 +139,20 @@ For screenshots larger than **400,000 base64 characters** (~300 KB raw), the ext
 - Over **CLI (`bridge-cli.mjs`)**, the CLI downloads the binary directly to disk and awaits `DELETE` cleanup (4s timeout).
 - Over **MCP (`/mcp`)**, `index.ts` reads the blob back via `/internal/blob/:blobId?format=base64`, returns it as a native MCP `{ type: "image", data, mimeType }` block, and immediately deletes the temporary blob.
 - Any unclaimed blob is automatically purged by `BridgeHub.alarm()` after **30 minutes**.
+
+### 7. Smart Auto-Group & Window-Scoped Tab Group Persistence (`extension/tab-groups.js`)
+
+To keep agent work visually separated from the user's own tabs without hijacking manual organization:
+
+- Every agent-opened or agent-touched ungrouped tab is assigned into a window-scoped tab group (default title `"Antigravity"`, color `"blue"`) using `chrome.tabs.group()` and `chrome.tabGroups.update()`, serialized per `(windowId, title)` via an async lock so concurrent `open_tab` calls never create duplicate groups.
+- **Protection rules:** Always skips pinned tabs, `antigravity.google.com`, caller opt-outs (`group: false`), and tabs already belonging to a user-created (non-agent-managed) group.
+- **MV3 resilience:** Managed group IDs and `(windowId, title)` mappings persist in `chrome.storage.session` and fall back to `chrome.tabGroups.query({ windowId })` if session state is cold. Optional `groupTitle` / `groupColor` overrides and explicit `group_tabs` / `ungroup_tabs` actions allow per-task sub-groups.
+
+### 8. Shadow DOM Agent Cursor, Focus Box & Opt-In Follow-Agent (`extension/agent-overlay.js`)
+
+Because `cdp.js` dispatches pointer events directly to Blink via `Input.dispatchMouseEvent`, the user's OS hardware cursor remains completely free. To make agent activity easy to follow:
+
+- `overlayShowAction` lazily creates a `pointer-events: none` Shadow DOM host (`#__ag_agent_overlay_host__`, `z-index: 2147483647`) containing an animated branded pointer (default **200 ms** glide), click ripple ring, target bounding-box highlight, subtle viewport glow, and bottom-center action pill.
+- `overlaySetHidden(true)` hides the host and awaits two `requestAnimationFrame` frames right before `screenshot` captures (restoring in `finally`), keeping captured images clean.
+- `overlayClear()` removes the host cleanly on `detach_debugger`, auto-detach alarms, `close_tab`, or after **8 seconds** of inactivity.
+- **Opt-in Follow Agent:** Disabled (`false`) by default so the agent never steals focus away from `antigravity.google.com`; toggled in one click from the extension popup whenever the user wants Brave/Chrome to track the agent's active tab automatically. See [Tab Groups & Visual Agent Cursor](tab-groups-and-agent-cursor.md) for full details.

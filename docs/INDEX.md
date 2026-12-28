@@ -7,14 +7,16 @@ Welcome to the complete documentation for **Antigravity Browser Bridge**, a self
 | Guide | What It Covers | Best For |
 |---|---|---|
 | **[Start in a New Chat (Runbook)](../START-IN-NEW-CHAT.md)** | Copy-paste handoff prompt + exact Option 1 + Option 4 step-by-step execution checklist (private GitHub repo, zero-CLI Cloudflare Git deploy, Chrome/Brave extension load, Antigravity Web App skill & Network Secrets, end-to-end verification) | Running the full setup in a fresh Antigravity Web App chat |
-| **[Architecture & Design](architecture.md)** | System components, sequence diagrams, WebSocket Hibernation, binary chunked SQLite blob pipeline, Shadow DOM ref mapping, and multi-room isolation | Developers & technical overview |
-| **[Setup & Deployment](setup-and-deployment.md)** | Policy checks, zero-CLI Cloudflare Git deploy (plus Wrangler CLI option), loading the extension in Chrome/Brave, multi-browser rooms, and connecting Antigravity Web App / other clients | First-time setup & rollout |
-| **[API, MCP & Tools Reference](api-and-tools-reference.md)** | Every HTTP endpoint, binary + JSON chunk upload formats, WebSocket message frames, close codes, all **18** MCP tools/actions, and the full `bridge-cli.mjs` command reference with recipes | Agent authors, CLI users, integrators |
+| **[Tab Groups & Visual Agent Cursor (v1.1.0)](tab-groups-and-agent-cursor.md)** | Smart Auto-Group policy & session persistence, optional task group names, Shadow DOM agent cursor/focus highlight, screenshot auto-hide, opt-in Follow Agent toggle, and `v1.0.0 → v1.1.0` reload checklist | Understanding, configuring, and verifying v1.1.0 UX features |
+| **[Architecture & Design](architecture.md)** | System components, sequence diagrams, WebSocket Hibernation, binary chunked SQLite blob pipeline, Shadow DOM ref mapping, tab groups, and overlay lifecycle | Developers & technical overview |
+| **[Setup & Deployment](setup-and-deployment.md)** | Policy checks, zero-CLI Cloudflare Git deploy (plus Wrangler CLI option), loading/reloading the extension in Chrome/Brave, multi-browser rooms, and connecting Antigravity Web App / other clients | First-time setup, upgrades & rollout |
+| **[API, MCP & Tools Reference](api-and-tools-reference.md)** | Every HTTP endpoint, binary + JSON chunk upload formats, WebSocket message frames, close codes, all **20** MCP tools/actions, and the full `bridge-cli.mjs` command reference with recipes | Agent authors, CLI users, integrators |
 | **[Security, Privacy & Limits](security-and-limits.md)** | Auth & token separation (`RELAY_TOKEN` vs `AGENT_TOKEN`), hardened denylist rules (`url-guard.js`), `file://` & `%PDF` protection, tab redaction, MV3 auto-detach, DLP notes, and exact Cloudflare free-tier limits | Security reviews & corporate laptops |
-| **[Troubleshooting & Operations](troubleshooting.md)** | Symptom-to-fix table, HTTP/WS error lookup, PDF & React input quirks, `wrangler tail` logging, updating, and uninstalling | Debugging & day-to-day maintenance |
+| **[Troubleshooting & Operations](troubleshooting.md)** | Symptom-to-fix table, HTTP/WS error lookup, PDF & React input quirks, tab-group/overlay edge cases, `wrangler tail` logging, updating, and uninstalling | Debugging & day-to-day maintenance |
 
 ## Recommended Reading Paths
 
+- **Upgrading to v1.1.0 (Tab Grouping + Visual Agent Cursor)?** Start with **[Tab Groups & Visual Agent Cursor](tab-groups-and-agent-cursor.md)**.
 - **Starting in a fresh Antigravity Web App chat?** Open **[`START-IN-NEW-CHAT.md`](../START-IN-NEW-CHAT.md)** first — it has the exact copy-paste prompt and step-by-step checklist.
 - **Want the complete all-in-one reference?** Read **[`DOCUMENTATION.md`](../DOCUMENTATION.md)** at the root of the archive.
 - **Automating forms or analyzing PDFs from chat or CLI?** Read **[API, MCP & Tools Reference → Common Workflows](api-and-tools-reference.md#common-workflows)**.
@@ -27,9 +29,10 @@ antigravity-browser-bridge/
 ├── START-IN-NEW-CHAT.md               # Copy-paste handoff prompt + Option 1 & 4 runbook
 ├── README.md                          # Quick-start overview
 ├── DOCUMENTATION.md                   # Single consolidated master documentation file
-├── .gitignore                         # Excludes node_modules, .wrangler, dist
+├── .gitignore                         # Excludes node_modules, .wrangler, dist, bundles, *.zip
 ├── docs/                              # Modular documentation
 │   ├── INDEX.md
+│   ├── tab-groups-and-agent-cursor.md # v1.1.0 Smart Tab Groups & Visual Cursor guide
 │   ├── architecture.md
 │   ├── setup-and-deployment.md
 │   ├── api-and-tools-reference.md
@@ -41,12 +44,14 @@ antigravity-browser-bridge/
 │   ├── tsconfig.json
 │   ├── wrangler.jsonc
 │   └── src/
-│       ├── index.ts                   # Auth, routing, REST API, Streamable HTTP /mcp
+│       ├── index.ts                   # Auth, routing, REST API, Streamable HTTP /mcp (v1.1.0)
 │       ├── hub.ts                     # BridgeHub DO (WS hibernation + SQLite binary blobs)
-│       └── tools.ts                   # 18 MCP tool schemas & descriptions
-├── extension/                         # Zero-build Chrome/Brave MV3 extension
-│   ├── manifest.json
+│       └── tools.ts                   # 20 MCP tool schemas & descriptions
+├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.1.0)
+│   ├── manifest.json                  # Includes tabGroups permission
 │   ├── url-guard.js                   # Hardened URL/domain/path/scheme denylist matcher
+│   ├── tab-groups.js                  # Smart Auto-Group + explicit tab group manager
+│   ├── agent-overlay.js               # Shadow DOM agent cursor, focus box, ripple & pill
 │   ├── background.js                  # Service worker (WS watchdog, denylist, dispatcher)
 │   ├── cdp.js                         # chrome.debugger helper + session/alarm auto-detach
 │   ├── page-tools.js                  # Standalone DOM + Shadow DOM snapshot & form helpers
@@ -60,7 +65,8 @@ antigravity-browser-bridge/
 │   └── my-browser-bridge/             # Ready-to-upload Antigravity Skill folder
 │       ├── SKILL.md
 │       └── scripts/bridge-cli.mjs
-└── bundles/                           # Convenience sub-archives inside the master zip
-    ├── antigravity-browser-extension.zip  # Extension-only zip (unzip -> Load unpacked)
-    └── my-browser-bridge-skill.zip        # Skill-only zip (upload to Plugins -> Skills)
+└── bundles/                           # Generated locally (gitignored) for release zips
+    ├── antigravity-browser-extension-v1.1.0.zip
+    ├── my-browser-bridge-skill-v1.1.0.zip
+    └── antigravity-browser-bridge-v1.1.0-handoff.zip
 ```

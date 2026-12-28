@@ -98,10 +98,10 @@ async function handleMcpMessage(
         capabilities: { tools: {} },
         serverInfo: {
           name: "antigravity-browser-bridge",
-          version: "1.0.0",
+          version: "1.1.0",
         },
         instructions:
-          "Controls the user's connected Chrome/Brave browser via their local extension. Start with browser_status or browser_list_tabs. For automation, call browser_get_page_content to obtain element refs (e1, e2, ...), then pass refs to browser_click, browser_type, or browser_fill_form. For PDFs, call browser_fetch_pdf to obtain a downloadable PDF URL on the relay.",
+          "Controls the user's connected Chrome/Brave browser via their local extension. Start with browser_status or browser_list_tabs. Tabs you open or act on are automatically grouped into the user's Antigravity tab group (or pass groupTitle/groupColor on browser_open_tab, or use browser_group_tabs/browser_ungroup_tabs). For automation, call browser_get_page_content to obtain element refs (e1, e2, ...), then pass refs to browser_click, browser_type, or browser_fill_form. Call browser_detach_debugger when finished to clear both the debugging banner and visual cursor overlay.",
       },
     };
   }

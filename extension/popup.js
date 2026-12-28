@@ -71,6 +71,11 @@ function renderState(state) {
   const pauseBtn = $("pauseBtn");
   pauseBtn.textContent = s.paused ? "Resume" : "Pause";
 
+  const followBtn = $("followAgentBtn");
+  const followOn = Boolean(s.followAgent);
+  followBtn.classList.toggle("active", followOn);
+  $("followAgentLabel").textContent = followOn ? "Follow Agent: ON" : "Follow Agent: OFF";
+
   if (document.activeElement !== $("relayUrl")) $("relayUrl").value = s.relayUrl || "";
   if (document.activeElement !== $("token")) $("token").value = s.token || "";
   if (document.activeElement !== $("room")) $("room").value = s.room || "default";
@@ -79,6 +84,22 @@ function renderState(state) {
   }
   $("allowEval").checked = Boolean(s.allowEval);
   $("autoDetach").checked = Number(s.autoDetachMinutes) > 0;
+
+  // Agent UX settings
+  $("autoGroupTabs").checked = s.autoGroupTabs !== false;
+  if (document.activeElement !== $("defaultGroupTitle")) {
+    $("defaultGroupTitle").value = s.defaultGroupTitle || "Antigravity";
+  }
+  if (document.activeElement !== $("defaultGroupColor")) {
+    $("defaultGroupColor").value = s.defaultGroupColor || "blue";
+  }
+  $("showAgentCursor").checked = s.showAgentCursor !== false;
+  $("hideOverlayInScreenshots").checked = s.hideOverlayInScreenshots !== false;
+  const glideVal = Number.isFinite(Number(s.cursorGlideMs)) ? Number(s.cursorGlideMs) : 200;
+  if (document.activeElement !== $("cursorGlideMs")) {
+    $("cursorGlideMs").value = String(glideVal);
+  }
+  $("cursorGlideLabel").textContent = glideVal === 0 ? "(instant)" : `(${glideVal} ms)`;
 
   // Activity log
   const list = $("activityList");
@@ -152,6 +173,18 @@ $("detachBtn").addEventListener("click", async () => {
   await send({ type: "detach_all" });
 });
 
+$("followAgentBtn").addEventListener("click", async () => {
+  renderState(await send({ type: "toggle_follow_agent" }));
+});
+
+$("ungroupBtn").addEventListener("click", async () => {
+  const res = await send({ type: "ungroup_agent_tabs" });
+  const btn = $("ungroupBtn");
+  const orig = btn.textContent;
+  btn.textContent = res?.ungrouped ? `Ungrouped (${res.ungrouped})` : "No agent groups";
+  setTimeout(() => (btn.textContent = orig), 1800);
+});
+
 // Setup panel
 $("toggleTokenBtn").addEventListener("click", () => {
   const input = $("token");
@@ -191,6 +224,38 @@ $("testBtn").addEventListener("click", async () => {
     out.className = "hint err";
     out.textContent = res?.error || `HTTP ${res?.status}: ${res?.body?.error || "Failed"}`;
   }
+});
+
+// Agent UX panel
+$("cursorGlideMs").addEventListener("input", () => {
+  const v = Number($("cursorGlideMs").value);
+  $("cursorGlideLabel").textContent = v === 0 ? "(instant)" : `(${v} ms)`;
+});
+
+$("saveAgentBtn").addEventListener("click", async () => {
+  renderState(
+    await send({
+      type: "save_settings",
+      autoGroupTabs: $("autoGroupTabs").checked,
+      defaultGroupTitle: $("defaultGroupTitle").value,
+      defaultGroupColor: $("defaultGroupColor").value,
+      showAgentCursor: $("showAgentCursor").checked,
+      hideOverlayInScreenshots: $("hideOverlayInScreenshots").checked,
+      cursorGlideMs: Number($("cursorGlideMs").value),
+    })
+  );
+  const hint = $("agentSaved");
+  hint.className = "hint ok";
+  hint.textContent = "Agent UX settings saved.";
+  setTimeout(() => (hint.textContent = ""), 2500);
+});
+
+$("clearOverlayBtn").addEventListener("click", async () => {
+  await send({ type: "clear_overlay_all" });
+  const hint = $("agentSaved");
+  hint.className = "hint ok";
+  hint.textContent = "Cleared agent cursor overlay from open tabs.";
+  setTimeout(() => (hint.textContent = ""), 2200);
 });
 
 // Safety panel

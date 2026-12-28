@@ -1,4 +1,10 @@
 import * as cdp from "./cdp.js";
+import * as tabGroups from "./tab-groups.js";
+import {
+  overlayShowAction,
+  overlaySetHidden,
+  overlayClear,
+} from "./agent-overlay.js";
 import {
   DEFAULT_DENYLIST,
   CHROME_PDF_VIEWER_PREFIX,
@@ -23,8 +29,27 @@ const DEFAULT_SETTINGS = {
   paused: false,
   allowEval: false,
   autoDetachMinutes: 2,
+  autoGroupTabs: true,
+  defaultGroupTitle: tabGroups.DEFAULT_GROUP_TITLE,
+  defaultGroupColor: tabGroups.DEFAULT_GROUP_COLOR,
+  showAgentCursor: true,
+  cursorGlideMs: 200,
+  hideOverlayInScreenshots: true,
+  followAgent: false,
   denylist: DEFAULT_DENYLIST,
   log: [],
+};
+
+const GROUP_COLOR_HEX = {
+  grey: "#8b949e",
+  blue: "#3b82f6",
+  red: "#ef4444",
+  yellow: "#eab308",
+  green: "#22c55e",
+  pink: "#ec4899",
+  purple: "#a855f7",
+  cyan: "#06b6d4",
+  orange: "#f97316",
 };
 
 const MAX_LOG_ENTRIES = 25;
@@ -50,6 +75,9 @@ async function loadSettings() {
   settings = { ...DEFAULT_SETTINGS, ...stored };
   if (!Array.isArray(settings.denylist)) settings.denylist = [...DEFAULT_DENYLIST];
   if (!Array.isArray(settings.log)) settings.log = [];
+  settings.defaultGroupTitle = tabGroups.normalizeGroupTitle(settings.defaultGroupTitle);
+  settings.defaultGroupColor = tabGroups.normalizeGroupColor(settings.defaultGroupColor);
+  settings.cursorGlideMs = Math.min(Math.max(Number(settings.cursorGlideMs ?? 200) || 0, 0), 400);
   cdp.setAutoDetachMinutes(settings.autoDetachMinutes);
 }
 
@@ -356,8 +384,11 @@ function summarizeTarget(params, data) {
   if (params.ref) return `ref:${params.ref}`;
   if (params.selector) return params.selector;
   if (params.key) return `key:${params.key}`;
+  if (params.title || params.groupTitle) return `group:${params.title || params.groupTitle}`;
+  if (data?.title && data?.groupId !== undefined) return `group:${data.title} (#${data.groupId})`;
   if (data?.url) return data.url;
   if (params.tabId) return `tab:${params.tabId}`;
+  if (Array.isArray(params.tabIds) && params.tabIds.length) return `tabs:${params.tabIds.join(",")}`;
   return "";
 }
 
@@ -428,6 +459,104 @@ async function execInTab(tabId, func, args = []) {
     throw new Error("Script execution returned no result (page may be restricted).");
   }
   return results[0].result;
+}
+
+// --- Agent UX Helpers: Tab Grouping, Visual Cursor Overlay & Follow-Agent ---
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getOverlayAccentColor(overrideColor) {
+  const key = tabGroups.normalizeGroupColor(
+    overrideColor || settings.defaultGroupColor,
+    tabGroups.DEFAULT_GROUP_COLOR
+  );
+  return GROUP_COLOR_HEX[key] || "#3b82f6";
+}
+
+function shortLabel(text, fallback = "element") {
+  const clean = String(text || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return fallback;
+  return clean.length > 36 ? `${clean.slice(0, 35)}…` : clean;
+}
+
+async function maybeAutoGroupTab(tab, params = {}) {
+  if (!tab) return { grouped: false, reason: "no_tab" };
+  return tabGroups.ensureTabGrouped(tab, {
+    autoGroupEnabled: settings.autoGroupTabs !== false,
+    explicitGroupFlag: params.group,
+    title: params.groupTitle,
+    color: params.groupColor,
+    defaultTitle: settings.defaultGroupTitle,
+    defaultColor: settings.defaultGroupColor,
+  });
+}
+
+async function maybeFollowTab(tab) {
+  if (!settings.followAgent || !tab || typeof tab.id !== "number") return;
+  try {
+    if (!tab.active) {
+      await chrome.tabs.update(tab.id, { active: true });
+    }
+    if (typeof tab.windowId === "number") {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function showOverlayOnTab(tabId, payload = {}, { waitForGlide = false } = {}) {
+  if (!settings.showAgentCursor || typeof tabId !== "number") return;
+  const glideMs = Math.min(Math.max(Number(settings.cursorGlideMs ?? 200) || 0, 0), 400);
+  const accentColor = payload.accentColor || getOverlayAccentColor(payload.groupColor);
+  try {
+    await execInTab(tabId, overlayShowAction, [
+      {
+        ...payload,
+        glideMs: payload.glideMs !== undefined ? payload.glideMs : glideMs,
+        accentColor,
+      },
+    ]);
+    if (waitForGlide && glideMs > 0) {
+      await sleep(glideMs);
+    }
+  } catch {
+    // Restricted pages (PDF viewer, chrome://, Web Store) cannot be scripted — skip silently
+  }
+}
+
+async function setOverlayHiddenOnTab(tabId, hidden) {
+  if (typeof tabId !== "number") return;
+  try {
+    await execInTab(tabId, overlaySetHidden, [Boolean(hidden)]);
+  } catch {
+    // ignore
+  }
+}
+
+async function clearOverlayOnTab(tabId) {
+  if (typeof tabId !== "number") return false;
+  try {
+    const res = await execInTab(tabId, overlayClear, []);
+    return Boolean(res?.cleared);
+  } catch {
+    return false;
+  }
+}
+
+async function clearOverlayAllTabs() {
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  let cleared = 0;
+  for (const t of tabs) {
+    if (!t.id || !t.url || !/^https?:\/\//i.test(t.url)) continue;
+    if (isTabBlocked(t.url)) continue;
+    if (await clearOverlayOnTab(t.id)) cleared++;
+  }
+  return cleared;
 }
 
 // --- Binary / Blob chunk upload helpers ---
@@ -541,7 +670,13 @@ async function dispatchAction(action, params) {
       const blocked = isTabBlocked(active.url);
       activeTab = blocked
         ? { id: active.id, title: "[blocked by denylist]", url: "[blocked by denylist]", blocked: true }
-        : { id: active.id, title: active.title, url: active.url, blocked: false };
+        : {
+            id: active.id,
+            title: active.title,
+            url: active.url,
+            groupId: typeof active.groupId === "number" && active.groupId >= 0 ? active.groupId : null,
+            blocked: false,
+          };
     }
     return {
       connected: true,
@@ -549,6 +684,14 @@ async function dispatchAction(action, params) {
       browser: await detectBrowserName(),
       extensionVersion: chrome.runtime.getManifest().version,
       allowEval: Boolean(settings.allowEval),
+      autoGroupTabs: settings.autoGroupTabs !== false,
+      defaultGroupTitle: settings.defaultGroupTitle || tabGroups.DEFAULT_GROUP_TITLE,
+      defaultGroupColor: settings.defaultGroupColor || tabGroups.DEFAULT_GROUP_COLOR,
+      showAgentCursor: settings.showAgentCursor !== false,
+      cursorGlideMs: Number(settings.cursorGlideMs ?? 200),
+      hideOverlayInScreenshots: settings.hideOverlayInScreenshots !== false,
+      followAgent: Boolean(settings.followAgent),
+      agentGroups: await tabGroups.listAgentGroups(),
       room: settings.room || "default",
       activeTab,
     };
@@ -557,10 +700,21 @@ async function dispatchAction(action, params) {
   if (action === "detach_debugger") {
     if (typeof params.tabId === "number") {
       const detached = await cdp.detachTab(params.tabId);
+      await clearOverlayOnTab(params.tabId);
       return { detached: detached ? 1 : 0 };
     }
     const count = await cdp.detachAll();
+    await clearOverlayAllTabs();
     return { detached: count };
+  }
+
+  if (action === "clear_overlay") {
+    if (typeof params.tabId === "number") {
+      const cleared = await clearOverlayOnTab(params.tabId);
+      return { cleared: cleared ? 1 : 0 };
+    }
+    const cleared = await clearOverlayAllTabs();
+    return { cleared };
   }
 
   if (settings.paused) {
@@ -569,7 +723,10 @@ async function dispatchAction(action, params) {
 
   switch (action) {
     case "list_tabs": {
-      const tabs = await chrome.tabs.query({});
+      const [tabs, groups] = await Promise.all([
+        chrome.tabs.query({}),
+        tabGroups.listTabGroups(),
+      ]);
       return {
         tabs: tabs.map((t) => {
           const blocked = isTabBlocked(t.url);
@@ -577,6 +734,7 @@ async function dispatchAction(action, params) {
             id: t.id,
             windowId: t.windowId,
             index: t.index,
+            groupId: typeof t.groupId === "number" && t.groupId >= 0 ? t.groupId : null,
             title: blocked ? "[blocked by denylist]" : t.title || "",
             url: blocked ? "[blocked by denylist]" : t.url || "",
             active: Boolean(t.active),
@@ -586,6 +744,7 @@ async function dispatchAction(action, params) {
             ...(blocked ? { blocked: true } : {}),
           };
         }),
+        groups,
       };
     }
 
@@ -594,10 +753,12 @@ async function dispatchAction(action, params) {
         throw new Error("open_tab requires an http:// or https:// url.");
       }
       assertUrlAllowed(params.url);
+      const shouldActivate = settings.followAgent ? true : params.active !== false;
       const tab = await chrome.tabs.create({
         url: params.url,
-        active: params.active !== false,
+        active: shouldActivate,
       });
+      const groupResult = await maybeAutoGroupTab(tab, params);
       const finalTab = params.waitForLoad === false ? tab : await waitForTabComplete(tab.id);
       if (isTabBlocked(finalTab.url)) {
         return {
@@ -606,10 +767,30 @@ async function dispatchAction(action, params) {
           url: "[blocked by denylist]",
           status: finalTab.status,
           blocked: true,
+          group: groupResult,
           note: "Page redirected to a denylisted URL; further actions on this tab are blocked.",
         };
       }
-      return { id: finalTab.id, title: finalTab.title, url: finalTab.url, status: finalTab.status };
+      if (params.waitForLoad !== false) {
+        let host = "";
+        try {
+          host = new URL(finalTab.url).hostname;
+        } catch {
+          host = "page";
+        }
+        await showOverlayOnTab(finalTab.id, {
+          kind: "navigate",
+          label: `Antigravity · Opened ${shortLabel(host, "page")}`,
+          groupColor: params.groupColor,
+        });
+      }
+      return {
+        id: finalTab.id,
+        title: finalTab.title,
+        url: finalTab.url,
+        status: finalTab.status,
+        group: groupResult,
+      };
     }
 
     case "navigate": {
@@ -619,6 +800,8 @@ async function dispatchAction(action, params) {
       assertUrlAllowed(params.url);
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeFollowTab(tab);
+      const groupResult = await maybeAutoGroupTab(tab, params);
       await chrome.tabs.update(tab.id, { url: params.url });
       const finalTab =
         params.waitForLoad === false
@@ -631,10 +814,73 @@ async function dispatchAction(action, params) {
           url: "[blocked by denylist]",
           status: finalTab.status,
           blocked: true,
+          group: groupResult,
           note: "Page redirected to a denylisted URL; further actions on this tab are blocked.",
         };
       }
-      return { id: finalTab.id, title: finalTab.title, url: finalTab.url, status: finalTab.status };
+      if (params.waitForLoad !== false) {
+        let host = "";
+        try {
+          host = new URL(finalTab.url).hostname;
+        } catch {
+          host = "page";
+        }
+        await showOverlayOnTab(finalTab.id, {
+          kind: "navigate",
+          label: `Antigravity · Navigated to ${shortLabel(host, "page")}`,
+          groupColor: params.groupColor,
+        });
+      }
+      return {
+        id: finalTab.id,
+        title: finalTab.title,
+        url: finalTab.url,
+        status: finalTab.status,
+        group: groupResult,
+      };
+    }
+
+    case "group_tabs": {
+      let tabIds = Array.isArray(params.tabIds)
+        ? params.tabIds.map(Number).filter((n) => Number.isInteger(n))
+        : [];
+      if (tabIds.length === 0 && typeof params.tabId === "number") {
+        tabIds = [params.tabId];
+      }
+      if (tabIds.length === 0 && typeof params.groupId !== "number") {
+        const active = await resolveTab();
+        tabIds = [active.id];
+      }
+      for (const id of tabIds) {
+        const t = await chrome.tabs.get(id);
+        assertUrlAllowed(t.url);
+      }
+      return tabGroups.groupTabsExplicit({
+        tabIds,
+        groupId: typeof params.groupId === "number" ? params.groupId : undefined,
+        title: params.title ?? params.groupTitle,
+        color: params.color ?? params.groupColor,
+        collapsed: typeof params.collapsed === "boolean" ? params.collapsed : undefined,
+        defaultTitle: settings.defaultGroupTitle,
+        defaultColor: settings.defaultGroupColor,
+      });
+    }
+
+    case "ungroup_tabs": {
+      let tabIds = Array.isArray(params.tabIds)
+        ? params.tabIds.map(Number).filter((n) => Number.isInteger(n))
+        : [];
+      if (tabIds.length === 0 && typeof params.tabId === "number") {
+        tabIds = [params.tabId];
+      }
+      for (const id of tabIds) {
+        const t = await chrome.tabs.get(id);
+        assertUrlAllowed(t.url);
+      }
+      return tabGroups.ungroupTabsExplicit({
+        tabIds,
+        agentOnly: params.agentOnly !== false,
+      });
     }
 
     case "activate_tab": {
@@ -651,6 +897,7 @@ async function dispatchAction(action, params) {
       }
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await clearOverlayOnTab(params.tabId);
       await cdp.detachTab(params.tabId);
       await chrome.tabs.remove(params.tabId);
       return { closed: params.tabId };
@@ -659,6 +906,13 @@ async function dispatchAction(action, params) {
     case "get_page_content": {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
+      await showOverlayOnTab(tab.id, {
+        kind: "badge",
+        label: "Antigravity · Inspecting page…",
+        groupColor: params.groupColor,
+      });
       return execInTab(tab.id, pageSnapshot, [
         {
           maxTextChars: params.maxTextChars,
@@ -677,29 +931,39 @@ async function dispatchAction(action, params) {
       }
       const format = params.format === "png" ? "png" : "jpeg";
       const quality = Math.min(Math.max(Math.round(Number(params.quality) || 75), 20), 95);
+      const hideOverlay = settings.hideOverlayInScreenshots !== false;
       let shot;
 
-      if (params.fullPage) {
-        shot = await cdp.captureScreenshot(tab.id, { fullPage: true, format, quality });
-      } else {
-        // Fast path via captureVisibleTab if tab is active (no debugger banner needed)
-        if (tab.active) {
-          try {
-            const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-              format,
-              ...(format === "jpeg" ? { quality } : {}),
-            });
-            const b64 = dataUrl.split(",")[1] || "";
-            shot = {
-              data: b64,
-              mimeType: format === "png" ? "image/png" : "image/jpeg",
-              fullPage: false,
-            };
-          } catch {
+      if (hideOverlay) {
+        await setOverlayHiddenOnTab(tab.id, true);
+      }
+      try {
+        if (params.fullPage) {
+          shot = await cdp.captureScreenshot(tab.id, { fullPage: true, format, quality });
+        } else {
+          // Fast path via captureVisibleTab if tab is active (no debugger banner needed)
+          if (tab.active) {
+            try {
+              const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+                format,
+                ...(format === "jpeg" ? { quality } : {}),
+              });
+              const b64 = dataUrl.split(",")[1] || "";
+              shot = {
+                data: b64,
+                mimeType: format === "png" ? "image/png" : "image/jpeg",
+                fullPage: false,
+              };
+            } catch {
+              shot = await cdp.captureScreenshot(tab.id, { fullPage: false, format, quality });
+            }
+          } else {
             shot = await cdp.captureScreenshot(tab.id, { fullPage: false, format, quality });
           }
-        } else {
-          shot = await cdp.captureScreenshot(tab.id, { fullPage: false, format, quality });
+        }
+      } finally {
+        if (hideOverlay) {
+          await setOverlayHiddenOnTab(tab.id, false);
         }
       }
 
@@ -730,6 +994,8 @@ async function dispatchAction(action, params) {
     case "click": {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
       let x = params.x;
       let y = params.y;
       let targetMeta = null;
@@ -745,6 +1011,34 @@ async function dispatchAction(action, params) {
         y = targetMeta.y;
       }
 
+      const clickLabel = shortLabel(
+        targetMeta?.text || params.text || params.ref || params.selector,
+        `(${Math.round(x)}, ${Math.round(y)})`
+      );
+      await showOverlayOnTab(
+        tab.id,
+        {
+          kind: "move",
+          label: `Antigravity · Clicking "${clickLabel}"`,
+          x,
+          y,
+          rect: targetMeta?.rect || null,
+          groupColor: params.groupColor,
+        },
+        { waitForGlide: true }
+      );
+      await showOverlayOnTab(tab.id, {
+        kind: "click",
+        label: `Antigravity · Clicked "${clickLabel}"`,
+        x,
+        y,
+        rect: targetMeta?.rect || null,
+        button: params.button || "left",
+        clickCount: params.clickCount || 1,
+        glideMs: 0,
+        groupColor: params.groupColor,
+      });
+
       await cdp.clickAt(tab.id, x, y, params.button || "left", params.clickCount || 1);
       return { clicked: true, x, y, target: targetMeta, url: tab.url };
     }
@@ -752,14 +1046,45 @@ async function dispatchAction(action, params) {
     case "type_text": {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
+      let targetMeta = null;
       if (params.ref || params.selector) {
-        const targetMeta = await execInTab(tab.id, pageResolveTarget, [
+        targetMeta = await execInTab(tab.id, pageResolveTarget, [
           { ref: params.ref, selector: params.selector, focus: false, selectAll: false },
         ]);
         if (!targetMeta?.found) {
           throw new Error(targetMeta?.error || "Type target not found.");
         }
+        const fieldLabel = shortLabel(targetMeta.text || params.ref || params.selector, "input");
+        await showOverlayOnTab(
+          tab.id,
+          {
+            kind: "move",
+            label: `Antigravity · Focusing "${fieldLabel}"`,
+            x: targetMeta.x,
+            y: targetMeta.y,
+            rect: targetMeta.rect || null,
+            groupColor: params.groupColor,
+          },
+          { waitForGlide: true }
+        );
+        await showOverlayOnTab(tab.id, {
+          kind: "click",
+          label: `Antigravity · Typing into "${fieldLabel}"`,
+          x: targetMeta.x,
+          y: targetMeta.y,
+          rect: targetMeta.rect || null,
+          glideMs: 0,
+          groupColor: params.groupColor,
+        });
         await cdp.clickAt(tab.id, targetMeta.x, targetMeta.y, "left", 1);
+      } else {
+        await showOverlayOnTab(tab.id, {
+          kind: "type",
+          label: "Antigravity · Typing text…",
+          groupColor: params.groupColor,
+        });
       }
 
       if (params.clear) {
@@ -779,6 +1104,13 @@ async function dispatchAction(action, params) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       if (!params.key) throw new Error("press_key requires key.");
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
+      await showOverlayOnTab(tab.id, {
+        kind: "badge",
+        label: `Antigravity · Pressing ${shortLabel(params.key, "key")}`,
+        groupColor: params.groupColor,
+      });
       await cdp.pressKey(tab.id, params.key);
       return { pressed: params.key };
     }
@@ -786,10 +1118,20 @@ async function dispatchAction(action, params) {
     case "select_option": {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
       const res = await execInTab(tab.id, pageSelectOption, [
         { ref: params.ref, selector: params.selector, value: params.value },
       ]);
       if (!res?.ok) throw new Error(res?.error || "Failed to select option.");
+      await showOverlayOnTab(tab.id, {
+        kind: "select",
+        label: `Antigravity · Selected "${shortLabel(res.selectedText || params.value, "option")}"`,
+        x: res.x,
+        y: res.y,
+        rect: res.rect || null,
+        groupColor: params.groupColor,
+      });
       return res;
     }
 
@@ -797,7 +1139,25 @@ async function dispatchAction(action, params) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       if (!Array.isArray(params.fields)) throw new Error("fill_form requires fields array.");
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
+      await showOverlayOnTab(tab.id, {
+        kind: "fill",
+        label: `Antigravity · Filling ${params.fields.length} form field${params.fields.length === 1 ? "" : "s"}…`,
+        groupColor: params.groupColor,
+      });
       const results = await execInTab(tab.id, pageFillForm, [params.fields]);
+      const lastRect = [...results].reverse().find((r) => r?.ok && r.rect)?.rect || null;
+      if (lastRect) {
+        await showOverlayOnTab(tab.id, {
+          kind: "fill",
+          label: `Antigravity · Filled ${results.filter((r) => r?.ok).length}/${results.length} fields`,
+          x: Math.round(lastRect.left + lastRect.width / 2),
+          y: Math.round(lastRect.top + lastRect.height / 2),
+          rect: lastRect,
+          groupColor: params.groupColor,
+        });
+      }
 
       let submitted = false;
       if (params.submitRef || params.submitSelector) {
@@ -807,6 +1167,28 @@ async function dispatchAction(action, params) {
         if (!targetMeta?.found) {
           throw new Error(`Fields filled, but submit button not found: ${targetMeta?.error}`);
         }
+        const subLabel = shortLabel(targetMeta.text || params.submitRef || params.submitSelector, "Submit");
+        await showOverlayOnTab(
+          tab.id,
+          {
+            kind: "move",
+            label: `Antigravity · Submitting ("${subLabel}")`,
+            x: targetMeta.x,
+            y: targetMeta.y,
+            rect: targetMeta.rect || null,
+            groupColor: params.groupColor,
+          },
+          { waitForGlide: true }
+        );
+        await showOverlayOnTab(tab.id, {
+          kind: "click",
+          label: `Antigravity · Submitted ("${subLabel}")`,
+          x: targetMeta.x,
+          y: targetMeta.y,
+          rect: targetMeta.rect || null,
+          glideMs: 0,
+          groupColor: params.groupColor,
+        });
         await cdp.clickAt(tab.id, targetMeta.x, targetMeta.y, "left", 1);
         submitted = true;
       }
@@ -816,14 +1198,38 @@ async function dispatchAction(action, params) {
     case "scroll": {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
       const res = await execInTab(tab.id, pageScroll, [params]);
       if (!res?.ok) throw new Error(res?.error || "Scroll failed.");
+      const scrollDesc = params.ref || params.selector
+        ? `to ${shortLabel(params.ref || params.selector, "target")}`
+        : params.direction || "down";
+      await showOverlayOnTab(tab.id, {
+        kind: "scroll",
+        label: `Antigravity · Scrolled ${scrollDesc}`,
+        ...(res.rect
+          ? {
+              x: Math.round(res.rect.left + res.rect.width / 2),
+              y: Math.round(res.rect.top + res.rect.height / 2),
+              rect: res.rect,
+            }
+          : {}),
+        groupColor: params.groupColor,
+      });
       return res;
     }
 
     case "wait_for": {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeFollowTab(tab);
+      await maybeAutoGroupTab(tab, params);
+      await showOverlayOnTab(tab.id, {
+        kind: "wait",
+        label: `Antigravity · Waiting for ${shortLabel(params.text || params.selector || params.urlIncludes, "page")}…`,
+        groupColor: params.groupColor,
+      });
       const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 15000, 500), 60000);
       const deadline = Date.now() + timeoutMs;
 
@@ -848,6 +1254,7 @@ async function dispatchAction(action, params) {
 
     case "fetch_pdf": {
       const tab = await resolveTab(params.tabId);
+      await maybeAutoGroupTab(tab, params);
       const maxBytes = Math.min(Math.max(Number(params.maxBytes) || 26214400, 1024), 29 * 1024 * 1024);
 
       let targetUrl = params.url || extractViewerPdfUrl(tab.url);
@@ -952,6 +1359,7 @@ async function dispatchAction(action, params) {
       }
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
+      await maybeAutoGroupTab(tab, params);
       if (typeof params.code !== "string") throw new Error("eval_js requires code string.");
       const value = await cdp.evalInPage(tab.id, params.code);
       return { value };
@@ -993,7 +1401,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (typeof msg.autoDetachMinutes === "number") patch.autoDetachMinutes = msg.autoDetachMinutes;
         if (Array.isArray(msg.denylist)) patch.denylist = msg.denylist;
         if (typeof msg.paused === "boolean") patch.paused = msg.paused;
+        if (typeof msg.autoGroupTabs === "boolean") patch.autoGroupTabs = msg.autoGroupTabs;
+        if (typeof msg.defaultGroupTitle === "string") {
+          patch.defaultGroupTitle = tabGroups.normalizeGroupTitle(msg.defaultGroupTitle);
+        }
+        if (typeof msg.defaultGroupColor === "string") {
+          patch.defaultGroupColor = tabGroups.normalizeGroupColor(msg.defaultGroupColor);
+        }
+        if (typeof msg.showAgentCursor === "boolean") patch.showAgentCursor = msg.showAgentCursor;
+        if (typeof msg.hideOverlayInScreenshots === "boolean") {
+          patch.hideOverlayInScreenshots = msg.hideOverlayInScreenshots;
+        }
+        if (typeof msg.cursorGlideMs === "number" && Number.isFinite(msg.cursorGlideMs)) {
+          patch.cursorGlideMs = Math.min(Math.max(Math.round(msg.cursorGlideMs), 0), 400);
+        }
+        if (typeof msg.followAgent === "boolean") patch.followAgent = msg.followAgent;
         await saveSettings(patch);
+        if (patch.showAgentCursor === false) {
+          await clearOverlayAllTabs();
+        }
         updateBadge();
         return getPublicState();
       }
@@ -1008,9 +1434,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         updateBadge();
         return getPublicState();
 
+      case "toggle_follow_agent":
+        await saveSettings({ followAgent: !settings.followAgent });
+        broadcastState();
+        return getPublicState();
+
       case "detach_all": {
         const count = await cdp.detachAll();
-        return { detached: count };
+        const cleared = await clearOverlayAllTabs();
+        return { detached: count, clearedOverlays: cleared };
+      }
+
+      case "clear_overlay_all": {
+        const cleared = await clearOverlayAllTabs();
+        return { cleared };
+      }
+
+      case "ungroup_agent_tabs": {
+        return tabGroups.ungroupTabsExplicit({ agentOnly: true });
       }
 
       case "clear_log":
@@ -1044,6 +1485,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     const tabId = cdp.getTabIdFromDetachAlarm(alarm.name);
     if (tabId !== null) {
       await cdp.detachTab(tabId);
+      await clearOverlayOnTab(tabId);
     }
     return;
   }

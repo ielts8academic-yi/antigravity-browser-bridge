@@ -7,14 +7,16 @@ Welcome to the complete documentation for **Antigravity Browser Bridge**, a self
 | Guide | What It Covers | Best For |
 |---|---|---|
 | **[Start in a New Chat (Runbook)](#start-in-a-new-antigravity-web-app-chat-option-1--option-4-runbook)** | Copy-paste handoff prompt + exact Option 1 + Option 4 step-by-step execution checklist (private GitHub repo, zero-CLI Cloudflare Git deploy, Chrome/Brave extension load, Antigravity Web App skill & Network Secrets, end-to-end verification) | Running the full setup in a fresh Antigravity Web App chat |
-| **[Architecture & Design](#architecture--design)** | System components, sequence diagrams, WebSocket Hibernation, binary chunked SQLite blob pipeline, Shadow DOM ref mapping, and multi-room isolation | Developers & technical overview |
-| **[Setup & Deployment](#setup--deployment-guide)** | Policy checks, zero-CLI Cloudflare Git deploy (plus Wrangler CLI option), loading the extension in Chrome/Brave, multi-browser rooms, and connecting Antigravity Web App / other clients | First-time setup & rollout |
-| **[API, MCP & Tools Reference](#api-mcp--tools-reference)** | Every HTTP endpoint, binary + JSON chunk upload formats, WebSocket message frames, close codes, all **18** MCP tools/actions, and the full `bridge-cli.mjs` command reference with recipes | Agent authors, CLI users, integrators |
+| **[Tab Groups & Visual Agent Cursor (v1.1.0)](#smart-tab-grouping--visual-agent-cursor-v110)** | Smart Auto-Group policy & session persistence, optional task group names, Shadow DOM agent cursor/focus highlight, screenshot auto-hide, opt-in Follow Agent toggle, and `v1.0.0 → v1.1.0` reload checklist | Understanding, configuring, and verifying v1.1.0 UX features |
+| **[Architecture & Design](#architecture--design)** | System components, sequence diagrams, WebSocket Hibernation, binary chunked SQLite blob pipeline, Shadow DOM ref mapping, tab groups, and overlay lifecycle | Developers & technical overview |
+| **[Setup & Deployment](#setup--deployment-guide)** | Policy checks, zero-CLI Cloudflare Git deploy (plus Wrangler CLI option), loading/reloading the extension in Chrome/Brave, multi-browser rooms, and connecting Antigravity Web App / other clients | First-time setup, upgrades & rollout |
+| **[API, MCP & Tools Reference](#api-mcp--tools-reference)** | Every HTTP endpoint, binary + JSON chunk upload formats, WebSocket message frames, close codes, all **20** MCP tools/actions, and the full `bridge-cli.mjs` command reference with recipes | Agent authors, CLI users, integrators |
 | **[Security, Privacy & Limits](#security-privacy--limits)** | Auth & token separation (`RELAY_TOKEN` vs `AGENT_TOKEN`), hardened denylist rules (`url-guard.js`), `file://` & `%PDF` protection, tab redaction, MV3 auto-detach, DLP notes, and exact Cloudflare free-tier limits | Security reviews & corporate laptops |
-| **[Troubleshooting & Operations](#troubleshooting--operations)** | Symptom-to-fix table, HTTP/WS error lookup, PDF & React input quirks, `wrangler tail` logging, updating, and uninstalling | Debugging & day-to-day maintenance |
+| **[Troubleshooting & Operations](#troubleshooting--operations)** | Symptom-to-fix table, HTTP/WS error lookup, PDF & React input quirks, tab-group/overlay edge cases, `wrangler tail` logging, updating, and uninstalling | Debugging & day-to-day maintenance |
 
 ## Recommended Reading Paths
 
+- **Upgrading to v1.1.0 (Tab Grouping + Visual Agent Cursor)?** Start with **[Tab Groups & Visual Agent Cursor](#smart-tab-grouping--visual-agent-cursor-v110)**.
 - **Starting in a fresh Antigravity Web App chat?** Open **[`START-IN-NEW-CHAT.md`](#start-in-a-new-antigravity-web-app-chat-option-1--option-4-runbook)** first — it has the exact copy-paste prompt and step-by-step checklist.
 - **Want the complete all-in-one reference?** Read **[`DOCUMENTATION.md`](#antigravity-browser-bridge--documentation)** at the root of the archive.
 - **Automating forms or analyzing PDFs from chat or CLI?** Read **[API, MCP & Tools Reference → Common Workflows](#common-workflows)**.
@@ -27,9 +29,10 @@ antigravity-browser-bridge/
 ├── START-IN-NEW-CHAT.md               # Copy-paste handoff prompt + Option 1 & 4 runbook
 ├── README.md                          # Quick-start overview
 ├── DOCUMENTATION.md                   # Single consolidated master documentation file
-├── .gitignore                         # Excludes node_modules, .wrangler, dist
+├── .gitignore                         # Excludes node_modules, .wrangler, dist, bundles, *.zip
 ├── docs/                              # Modular documentation
 │   ├── INDEX.md
+│   ├── tab-groups-and-agent-cursor.md # v1.1.0 Smart Tab Groups & Visual Cursor guide
 │   ├── architecture.md
 │   ├── setup-and-deployment.md
 │   ├── api-and-tools-reference.md
@@ -41,12 +44,14 @@ antigravity-browser-bridge/
 │   ├── tsconfig.json
 │   ├── wrangler.jsonc
 │   └── src/
-│       ├── index.ts                   # Auth, routing, REST API, Streamable HTTP /mcp
+│       ├── index.ts                   # Auth, routing, REST API, Streamable HTTP /mcp (v1.1.0)
 │       ├── hub.ts                     # BridgeHub DO (WS hibernation + SQLite binary blobs)
-│       └── tools.ts                   # 18 MCP tool schemas & descriptions
-├── extension/                         # Zero-build Chrome/Brave MV3 extension
-│   ├── manifest.json
+│       └── tools.ts                   # 20 MCP tool schemas & descriptions
+├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.1.0)
+│   ├── manifest.json                  # Includes tabGroups permission
 │   ├── url-guard.js                   # Hardened URL/domain/path/scheme denylist matcher
+│   ├── tab-groups.js                  # Smart Auto-Group + explicit tab group manager
+│   ├── agent-overlay.js               # Shadow DOM agent cursor, focus box, ripple & pill
 │   ├── background.js                  # Service worker (WS watchdog, denylist, dispatcher)
 │   ├── cdp.js                         # chrome.debugger helper + session/alarm auto-detach
 │   ├── page-tools.js                  # Standalone DOM + Shadow DOM snapshot & form helpers
@@ -60,9 +65,10 @@ antigravity-browser-bridge/
 │   └── my-browser-bridge/             # Ready-to-upload Antigravity Skill folder
 │       ├── SKILL.md
 │       └── scripts/bridge-cli.mjs
-└── bundles/                           # Convenience sub-archives inside the master zip
-    ├── antigravity-browser-extension.zip  # Extension-only zip (unzip -> Load unpacked)
-    └── my-browser-bridge-skill.zip        # Skill-only zip (upload to Plugins -> Skills)
+└── bundles/                           # Generated locally (gitignored) for release zips
+    ├── antigravity-browser-extension-v1.1.0.zip
+    ├── my-browser-bridge-skill-v1.1.0.zip
+    └── antigravity-browser-bridge-v1.1.0-handoff.zip
 ```
 
 ---
@@ -211,6 +217,172 @@ For full technical details, see **`DOCUMENTATION.md`** (single all-in-one refere
 
 ---
 
+# Smart Tab Grouping & Visual Agent Cursor (`v1.1.0`)
+
+This guide documents the two `v1.1.0` user-experience features added to **Antigravity Browser Bridge**:
+
+1. **Smart Auto-Group + Optional Task Group Name** (`extension/tab-groups.js`)
+2. **Snappy Shadow DOM Agent Cursor + Element Highlight + Opt-In "Follow Agent"** (`extension/agent-overlay.js`)
+
+Both features run directly inside the zero-build Manifest V3 extension (`extension/`) with lightweight optional tool/CLI extensions in the Cloudflare Worker relay (`relay/src/tools.ts`, `relay/src/hub.ts`) and `agent-kit/bridge-cli.mjs`.
+
+---
+
+## Feature 1 — Smart Auto-Group + Optional Task Group Name
+
+### Design Goals
+- Keep your Brave/Chrome tab bar organized automatically whenever an agent opens or acts on tabs.
+- Never disturb your personal workflow: **skip `antigravity.google.com`**, **skip pinned tabs**, and **never steal tabs already placed in your own manual tab groups**.
+- Survive Manifest V3 service-worker restarts cleanly using `chrome.storage.session` + live window group discovery.
+- Support both **zero-effort default grouping** (`Antigravity`, blue) and **task-specific group overrides** (e.g., `Research`, purple) or explicit `group_tabs` / `ungroup_tabs` calls.
+
+### Architecture & Decision Flow
+
+```mermaid
+flowchart TD
+    A["Agent action on tab<br/>(open_tab, navigate, click, type, fill_form, scroll, content, ...)"] --> B{"autoGroupTabs ON<br/>and group !== false?"}
+    B -- No --> SKIP1["Skip grouping"]
+    B -- Yes --> C{"tab.pinned or<br/>antigravity.google.com?"}
+    C -- Yes --> SKIP2["Skip (protected)"]
+    C -- No --> D{"Already in a tab group?"}
+    D -- "Yes, NOT managed by Antigravity" --> SKIP3["Preserve user's group"]
+    D -- "Yes, already in target group" --> OK0["Reuse existing group"]
+    D -- "No (ungrouped) or switching between agent groups" --> E["Acquire per-(windowId, title) lock"]
+    E --> F{"Reusable group in same window?<br/>(session cache or tabGroups.query)"}
+    F -- Yes --> G["chrome.tabs.group({ tabIds, groupId })"]
+    F -- No --> H["chrome.tabs.group({ tabIds, createProperties: { windowId } })<br/>+ chrome.tabGroups.update({ title, color, collapsed: false })"]
+    G --> I["Persist groupId + managedGroupIds<br/>to chrome.storage.session"]
+    H --> I
+```
+
+### Module Implementation (`extension/tab-groups.js`)
+
+| Responsibility | Implementation Detail |
+|---|---|
+| **Manifest permission** | `"tabGroups"` added to `extension/manifest.json` (`permissions`). |
+| **Window-scoped persistence** | Maps `${windowId}::${title.toLowerCase()}` → `groupId` and stores `managedGroupIds` in `chrome.storage.session` (`ag_tab_groups_v1`, `ag_managed_group_ids_v1`). Automatically prunes evicted IDs via `chrome.tabGroups.onRemoved` and on `listTabGroups()`. |
+| **Concurrency lock** | `withKeyLock(key, fn)` serializes concurrent `open_tab` calls for the same `(windowId, title)` so parallel tab opens never race to create duplicate `Antigravity` groups. |
+| **Service-worker restart recovery** | If `chrome.storage.session` cache is cold, `findReusableGroup` queries `chrome.tabGroups.query({ windowId })` by case-insensitive title match before creating a new group. |
+| **Protected hosts & tabs** | `evaluateAutoGroupPolicy` skips pinned tabs (`tab.pinned === true`), `antigravity.google.com` (and subdomains), caller opt-out (`group: false`), and any tab already in a non-agent-managed group (`!managedIds.has(tab.groupId)`). |
+| **Valid colors** | `grey`, `blue` (default), `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`. Invalid colors fall back to the user's default color. |
+| **Title normalization** | Whitespace collapsed and capped at **32 characters** (`DEFAULT_GROUP_TITLE = "Antigravity"`). |
+| **Non-fatal guarantee** | Auto-grouping in `ensureTabGrouped` never throws — if a browser does not implement `chrome.tabGroups` or a tab closes mid-flight, the primary browser action still succeeds and reports `{ grouped: false, reason }`. |
+
+### Explicit Tab Group Actions & CLI Commands
+
+| Action / MCP Tool | CLI Command | Behavior |
+|---|---|---|
+| `open_tab` / `browser_open_tab` | `node bridge-cli.mjs open <url> [--group-title "Research"] [--group-color purple] [--no-group]` | Opens the tab and auto-groups it immediately (before waiting for load). Returns `group: { grouped, created, groupId, title, color }`. |
+| `navigate` / `browser_navigate` | `node bridge-cli.mjs navigate <url> --tab <ID> [--group-title "Docs"] [--group-color cyan]` | Navigates and auto-groups (unless protected or `--no-group`). |
+| `list_tabs` / `browser_list_tabs` | `node bridge-cli.mjs tabs` | Includes `groupId` (`number \| null`) on each tab plus a top-level `groups: [{ id, windowId, title, color, collapsed, managedByAgent }]` array. |
+| `group_tabs` / `browser_group_tabs` | `node bridge-cli.mjs group --tabs <ID1>,<ID2> --title "Research" --color purple [--collapsed \| --expanded]` | Groups specific unpinned tabs (same window, denylist-checked) or updates an existing `--group-id`. |
+| `ungroup_tabs` / `browser_ungroup_tabs` | `node bridge-cli.mjs ungroup [--tabs <ID1>,<ID2>] [--all]` | Ungroups specified tabs, or (when omitted) ungroups all tabs in **Antigravity-managed** groups only (`--all` also ungroups non-agent groups). |
+| Popup 1-click button | **Ungroup Tabs** (in quick strip) | Instantly ungroups all Antigravity-managed tabs in one click. |
+
+### Known Platform Constraints (Acceptable Tradeoffs)
+- **Pinned tabs:** Chromium forbids adding pinned tabs to tab groups; they are cleanly skipped.
+- **Window boundary:** Chromium tab groups cannot span multiple browser windows; each window gets its own `Antigravity` group automatically.
+- **Brave tab-strip title repaint:** Older Brave builds (Chromium ~145, `brave/brave-browser#52949`) showed group colors immediately but occasionally delayed repainting the title chip on programmatic updates. Brave Chromium 159+ should render both cleanly; verify visually after reloading `v1.1.0`.
+
+---
+
+## Feature 2 — Snappy Shadow DOM Agent Cursor + Element Highlight + Opt-In "Follow Agent"
+
+### Why Your Physical Mouse Stays Free
+`extension/cdp.js` (`clickAt`, `insertText`, `pressKey`) dispatches trusted input via Chrome DevTools Protocol (`Input.dispatchMouseEvent`), which targets the tab's renderer directly without moving your Windows/macOS OS cursor. Feature 2 adds a clean, zero-interference visual layer inside web pages so you can see exactly where the agent is pointing and focusing.
+
+### Architecture & Visual Components (`extension/agent-overlay.js`)
+
+All overlay functions (`overlayShowAction`, `overlaySetHidden`, `overlayClear`) are standalone functions injected on demand via `chrome.scripting.executeScript` — requiring **no persistent content scripts** and **no extra manifest permissions**.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent (CLI / MCP)
+    participant B as Extension (background.js)
+    participant O as Page Shadow DOM (agent-overlay.js)
+    participant C as CDP (cdp.js)
+
+    A->>B: click { tabId, ref: "e5" }
+    B->>B: maybeFollowTab (only if Follow Agent = ON)
+    B->>B: maybeAutoGroupTab (default: ON)
+    B->>O: pageResolveTarget -> { x, y, rect, text }
+    B->>O: overlayShowAction({ kind: "move", x, y, rect, glideMs: 200 })
+    Note over O: Pointer glides smoothly (200ms)<br/>Focus box wraps target rect<br/>Bottom pill: Clicking "..."
+    B->>B: await sleep(glideMs)
+    B->>O: overlayShowAction({ kind: "click", x, y, glideMs: 0 })
+    Note over O: Click ripple ring + press scale
+    B->>C: Input.dispatchMouseEvent (mouseMoved -> mousePressed -> mouseReleased)
+    Note over O: pointer-events: none -> real click hits page cleanly
+    A->>B: screenshot { tabId }
+    B->>O: overlaySetHidden(true) + 2x requestAnimationFrame
+    B->>C: captureVisibleTab / Page.captureScreenshot
+    B->>O: overlaySetHidden(false)
+    A->>B: detach_debugger { tabId }
+    B->>C: chrome.debugger.detach
+    B->>O: overlayClear()
+```
+
+### Visual Elements Inside Shadow DOM (`#__ag_agent_overlay_host__`)
+1. **Isolated Host (`pointer-events: none`, `z-index: 2147483647`):** Uses an open Shadow DOM with `:host { all: initial; }` so page CSS never leaks in and overlay CSS never leaks out. Every CDP click passes straight through to the underlying webpage element.
+2. **Animated Agent Cursor (`.ag-cursor`):** Custom crisp SVG pointer with a compact `"Antigravity"` badge colored to match your active tab group color. Tracks its last `(x, y)` on `window.__agAgentOverlayState` and smoothly glides using `transform: translate3d(...)` (`cubic-bezier(0.22, 1, 0.36, 1)`), default **200 ms** (configurable `0–400 ms` in popup **Agent** tab).
+3. **Click Ripple & Press Feedback (`.ag-ripple`):** Expanding ring at `(x, y)` right as CDP clicks — blue/accent for left-click, amber double-ring for double-click, purple for right-click.
+4. **Element Focus Highlight Box (`.ag-focus`):** Rounded highlight box wrapped around the exact element `rect` returned by `pageResolveTarget`, `pageSelectOption`, `pageFillForm`, and targeted `pageScroll`.
+5. **Subtle Viewport Glow + Bottom Status Pill (`.ag-frame`, `.ag-pill`):** Thin colored viewport inset border and a dark translucent status pill anchored at **bottom-center** (so it never collides with Chrome/Brave's top yellow debugging banner).
+6. **Reduced Motion Support:** Automatically disables slide/ripple animations when `@media (prefers-reduced-motion: reduce)` is enabled in the OS.
+7. **Auto-Clean Lifecycle:**
+   - **During screenshots:** If *Hide overlay in screenshots* is ON (default), `overlaySetHidden(true)` hides the host and awaits two `requestAnimationFrame` frames before capture, then restores it in a `finally` block.
+   - **On idle:** Automatically fades out and removes the host node after **8 seconds** of inactivity.
+   - **On `detach_debugger` / auto-detach alarm / `close_tab` / popup Detach or Clear Cursor:** Immediately removes the overlay host and timers.
+
+### Opt-In "Follow Agent" Mode
+- **Default: `OFF`** — so while you are typing in `antigravity.google.com` or working in another tab, the agent works cleanly inside its tab group without stealing window focus.
+- **1-Click Toggle:** Click **`Follow Agent: OFF`** right beneath the top Connect/Pause/Detach row in the extension popup to switch it to **`Follow Agent: ON`**. When ON, active browsing commands (`open_tab`, `navigate`, `get_page_content`, `click`, `type_text`, `press_key`, `select_option`, `fill_form`, `scroll`, `wait_for`) automatically activate the target tab so you can watch the agent work live across tabs.
+- **User-only control:** Remote agents can *read* `followAgent` in `status`, but cannot forcibly toggle it ON remotely.
+
+### Known Platform Constraints (Acceptable Tradeoffs)
+- **Browser chrome & restricted pages:** Extensions cannot inject DOM overlays into the address bar, tab strip, `brave://`, `chrome://`, Chrome Web Store, or inside Chromium's sandboxed PDF viewer iframe. On those pages, overlay injection silently no-ops while automation continues unaffected.
+- **Glide timing:** A `200 ms` glide adds ~0.2 s per click/focus action. Set **Cursor Glide Speed** to `0 ms` (instant) or disable **Visual agent cursor** in the **Agent** tab whenever you want maximum batch speed.
+
+---
+
+## Settings Reference (Extension Popup → `Agent` Tab + Quick Strip)
+
+| Setting Key (`chrome.storage.local`) | UI Control | Default | Description |
+|---|---|---|---|
+| `followAgent` | Quick strip chip (`Follow Agent: OFF/ON`) | `false` | Auto-activates the tab the agent is currently working on. |
+| `autoGroupTabs` | Agent tab toggle | `true` | Auto-groups agent-opened and ungrouped tabs the agent works on. |
+| `defaultGroupTitle` | Agent tab text input | `"Antigravity"` | Default tab group label (max 32 chars). |
+| `defaultGroupColor` | Agent tab color select | `"blue"` | Default tab group color (also drives visual cursor accent color). |
+| `showAgentCursor` | Agent tab toggle | `true` | Enables the Shadow DOM cursor, focus box, click ripple, and status pill. |
+| `hideOverlayInScreenshots` | Agent tab toggle | `true` | Temporarily hides the overlay during `screenshot` captures. |
+| `cursorGlideMs` | Agent tab slider (`0–400 ms`) | `200` | Smooth pointer transition duration before clicking/focusing. |
+
+Live telemetry reported by `node bridge-cli.mjs status` (and `GET /api/status?live=1`):
+- `extensionVersion`: `"1.1.0"`
+- `autoGroupTabs`, `defaultGroupTitle`, `defaultGroupColor`
+- `showAgentCursor`, `cursorGlideMs`, `hideOverlayInScreenshots`
+- `followAgent`
+- `agentGroups`: array of active Antigravity-managed tab groups (`[{ id, windowId, title, color, collapsed, managedByAgent }]`)
+
+---
+
+## Upgrading From `v1.0.0` to `v1.1.0` in Brave / Chrome
+
+Because `v1.1.0` adds the `"tabGroups"` permission in `extension/manifest.json` and two new ES modules (`tab-groups.js`, `agent-overlay.js`):
+
+1. **Replace your unpacked extension folder** with the updated `extension/` files from `antigravity-browser-extension-v1.1.0.zip` (extract directly over your existing permanent extension folder so Chrome/Brave keeps the **same extension ID and saved `chrome.storage.local` settings** — your Relay URL, `RELAY_TOKEN`, Room, and Blocked Domains stay intact!).
+2. Open `brave://extensions` (or `chrome://extensions`).
+3. Click the **Reload (↻)** button on **Antigravity Browser Bridge**.
+   - Verify the version updates to **`1.1.0`** and the badge returns to green **`ON`**.
+4. Click the extension toolbar icon and confirm:
+   - The **`Follow Agent: OFF`** chip and **`Ungroup Tabs`** button appear below Connect/Pause/Detach.
+   - The new **`Agent`** tab appears between **Relay** and **Safety**.
+5. Run a live verification in Antigravity:
+   - `node <cli> status` → confirm `extensionVersion: "1.1.0"`, `autoGroupTabs: true`, `showAgentCursor: true`, `followAgent: false`.
+   - Open a test tab (e.g. `https://en.wikipedia.org/wiki/Main_Page`), verify it lands in the blue **`Antigravity`** tab group, perform a `type` + `click` (watch the animated cursor glide + focus box + click ripple), capture a `screenshot` (confirm the overlay is cleanly hidden in the image), test `--group-title "Research" --group-color purple`, then run `ungroup` and `detach`.
+
+---
+
 # Architecture & Design
 
 Antigravity Browser Bridge solves a specific networking constraint: **cloud-hosted Antigravity Remote Agents** (at `antigravity.google.com`) run inside isolated cloud VMs that cannot open inbound connections to your laptop or local browser, and corporate policies often prevent installing desktop apps (`Antigravity App`, `agy` CLI, or VS Code extensions).
@@ -353,6 +525,23 @@ For screenshots larger than **400,000 base64 characters** (~300 KB raw), the ext
 - Over **MCP (`/mcp`)**, `index.ts` reads the blob back via `/internal/blob/:blobId?format=base64`, returns it as a native MCP `{ type: "image", data, mimeType }` block, and immediately deletes the temporary blob.
 - Any unclaimed blob is automatically purged by `BridgeHub.alarm()` after **30 minutes**.
 
+### 7. Smart Auto-Group & Window-Scoped Tab Group Persistence (`extension/tab-groups.js`)
+
+To keep agent work visually separated from the user's own tabs without hijacking manual organization:
+
+- Every agent-opened or agent-touched ungrouped tab is assigned into a window-scoped tab group (default title `"Antigravity"`, color `"blue"`) using `chrome.tabs.group()` and `chrome.tabGroups.update()`, serialized per `(windowId, title)` via an async lock so concurrent `open_tab` calls never create duplicate groups.
+- **Protection rules:** Always skips pinned tabs, `antigravity.google.com`, caller opt-outs (`group: false`), and tabs already belonging to a user-created (non-agent-managed) group.
+- **MV3 resilience:** Managed group IDs and `(windowId, title)` mappings persist in `chrome.storage.session` and fall back to `chrome.tabGroups.query({ windowId })` if session state is cold. Optional `groupTitle` / `groupColor` overrides and explicit `group_tabs` / `ungroup_tabs` actions allow per-task sub-groups.
+
+### 8. Shadow DOM Agent Cursor, Focus Box & Opt-In Follow-Agent (`extension/agent-overlay.js`)
+
+Because `cdp.js` dispatches pointer events directly to Blink via `Input.dispatchMouseEvent`, the user's OS hardware cursor remains completely free. To make agent activity easy to follow:
+
+- `overlayShowAction` lazily creates a `pointer-events: none` Shadow DOM host (`#__ag_agent_overlay_host__`, `z-index: 2147483647`) containing an animated branded pointer (default **200 ms** glide), click ripple ring, target bounding-box highlight, subtle viewport glow, and bottom-center action pill.
+- `overlaySetHidden(true)` hides the host and awaits two `requestAnimationFrame` frames right before `screenshot` captures (restoring in `finally`), keeping captured images clean.
+- `overlayClear()` removes the host cleanly on `detach_debugger`, auto-detach alarms, `close_tab`, or after **8 seconds** of inactivity.
+- **Opt-in Follow Agent:** Disabled (`false`) by default so the agent never steals focus away from `antigravity.google.com`; toggled in one click from the extension popup whenever the user wants Brave/Chrome to track the agent's active tab automatically. See [Tab Groups & Visual Agent Cursor](#smart-tab-grouping--visual-agent-cursor-v110) for full details.
+
 ---
 
 # Setup & Deployment Guide
@@ -448,9 +637,13 @@ Click the extension icon → open the **Relay** tab:
 - Click **Save & Connect**.
 - Click **Test** to verify HTTP authentication against `/api/status`.
 
-#### Popup Tabs Overview
+#### Popup Tabs & Quick Strip Overview
 
+- **Quick Strip (below Connect / Pause / Detach):**
+  - **Follow Agent: OFF / ON:** 1-click toggle (OFF by default) — when ON, automatically activates whichever tab the agent is currently working on.
+  - **Ungroup Tabs:** 1-click cleanup that ungroups all tabs inside Antigravity-managed tab groups.
 - **Relay:** URL, token, room, Save & Connect, Test.
+- **Agent:** Auto-group toggle (ON by default), Default Group Name (`Antigravity`) & Color (`Blue`), Visual Agent Cursor toggle (ON by default), Hide overlay in screenshots toggle (ON by default), Cursor Glide Speed slider (`0–400 ms`, default `200 ms`), and **Clear Cursor** button.
 - **Safety:** Editable Domain / URL Prefix Denylist (one rule per line; supports bare domains, `https://host/path`, `host/path`, `scheme://`, and `*` wildcards), **Allow arbitrary JS eval** toggle (default OFF), and **Auto-detach debugger** toggle (default ON, 2 min idle, MV3 alarm-backed).
 - **Activity:** Last 25 commands with timestamp, duration, ok/error status, and target summary.
 - **Share:** Copy-ready **Remote MCP Config**, **CLI / Env Variables**, and **curl Status Check** snippets with token placeholder.
@@ -529,7 +722,7 @@ For local Antigravity CLI, App, or IDE setups that prefer stdio transport:
 
 ### Option D — Any Other MCP Client or Plain `curl`
 
-Any tool supporting JSON-RPC 2.0 over Streamable HTTP (`/mcp`) or plain HTTP `POST /api/command` works out of the box. See [API, MCP & Tools Reference](api-and-tools-reference.md).
+Any tool supporting JSON-RPC 2.0 over Streamable HTTP (`/mcp`) or plain HTTP `POST /api/command` works out of the box. See [API, MCP & Tools Reference](#api-mcp--tools-reference).
 
 ---
 
@@ -715,40 +908,44 @@ Supported `protocolVersion` values: `2024-11-05`, `2025-03-26` (default), `2025-
 
 Supported JSON-RPC 2.0 methods:
 
-- `initialize` — Returns server info (`antigravity-browser-bridge` `1.0.0`), `capabilities: { tools: {} }`, and usage instructions.
+- `initialize` — Returns server info (`antigravity-browser-bridge` `1.1.0`), `capabilities: { tools: {} }`, and usage instructions.
 - `notifications/initialized` (or any notification without `id`) — Returns HTTP `202` with empty body.
 - `ping` — Returns `{}`.
-- `tools/list` — Returns all 18 tool schemas from `relay/src/tools.ts`.
+- `tools/list` — Returns all 20 tool schemas from `relay/src/tools.ts`.
 - `tools/call` — Dispatches to `BridgeHub`:
-  - `browser_status` queries `/internal/status?live=1`, returning DO connection state plus live `paused`, `allowEval`, and redacted `activeTab`.
+  - `browser_status` queries `/internal/status?live=1`, returning DO connection state plus live `paused`, `allowEval`, `autoGroupTabs`, `defaultGroupTitle`, `defaultGroupColor`, `showAgentCursor`, `cursorGlideMs`, `hideOverlayInScreenshots`, `followAgent`, `agentGroups`, and redacted `activeTab`.
   - `browser_screenshot` returns a text metadata block **plus** a native MCP `{ type: "image", data, mimeType }` block (fetching and deleting any temporary blob automatically).
   - `browser_fetch_pdf` enriches the returned JSON with `downloadUrl` (`<origin>/api/blob/:blobId[?room=...]`) and download instructions.
   - Action failures return `{ isError: true, content: [{ type: "text", text: "<error>" }] }`.
 
 ---
 
-## All 18 MCP Tools / Extension Actions
+## All 20 MCP Tools / Extension Actions
 
 | MCP Tool Name | Internal Action | Parameters (`*` = required) | Debugger Banner? | Notes |
 |---|---|---|---|---|
-| `browser_status` | `get_status` | *(none)* | No | Works even when paused; returns `connected`, `paused`, `allowEval`, browser name, and `activeTab` (redacted if denylisted) |
-| `browser_list_tabs` | `list_tabs` | *(none)* | No | Lists all open tabs across windows; denylisted tabs have `title` and `url` redacted (`blocked: true`) |
-| `browser_open_tab` | `open_tab` | `url*`, `active` (`true`), `waitForLoad` (`true`) | No | Allows `http://` and `https://` only; checked against denylist before open and redacted if redirected onto a blocked domain |
-| `browser_navigate` | `navigate` | `url*`, `tabId`, `waitForLoad` (`true`) | No | Checks both current tab and destination URL against denylist; waits up to 20s and redacts if redirected onto a blocked domain |
+| `browser_status` | `get_status` | *(none)* | No | Works even when paused; returns `connected`, `paused`, `allowEval`, `autoGroupTabs`, `showAgentCursor`, `followAgent`, `agentGroups`, browser name, and `activeTab` (redacted if denylisted) |
+| `browser_list_tabs` | `list_tabs` | *(none)* | No | Lists all open tabs across windows (including `groupId`) plus `groups` metadata; denylisted tabs have `title` and `url` redacted (`blocked: true`) |
+| `browser_open_tab` | `open_tab` | `url*`, `active` (`true`), `waitForLoad` (`true`), `group` (`true`), `groupTitle`, `groupColor` | No | Allows `http://` and `https://` only; auto-groups into `Antigravity` (or `groupTitle`/`groupColor`); checked against denylist before open and redacted if redirected onto a blocked domain |
+| `browser_navigate` | `navigate` | `url*`, `tabId`, `waitForLoad` (`true`), `group`, `groupTitle`, `groupColor` | No | Checks both current tab and destination URL against denylist; auto-groups ungrouped work tabs; waits up to 20s and redacts if redirected onto a blocked domain |
+| `browser_group_tabs` | `group_tabs` | `tabIds`, `tabId`, `groupId`, `title`, `color`, `collapsed` | No | Groups unpinned, denylist-allowed tabs in the same window into a named/colored group, or renames/recolors/collapses an existing `groupId` |
+| `browser_ungroup_tabs` | `ungroup_tabs` | `tabIds`, `tabId`, `agentOnly` (`true`) | No | Removes specified tabs from their groups, or ungroups all tabs inside Antigravity-managed groups when `tabIds` is omitted |
 | `browser_activate_tab` | `activate_tab` | `tabId*` | No | Brings allowed tab and its window to front (blocked on denylisted tabs) |
-| `browser_close_tab` | `close_tab` | `tabId*` | No | Detaches debugger if attached, then closes allowed tab (blocked on denylisted tabs) |
+| `browser_close_tab` | `close_tab` | `tabId*` | No | Clears visual overlay and detaches debugger if attached, then closes allowed tab (blocked on denylisted tabs) |
 | `browser_get_page_content` | `get_page_content` | `tabId`, `maxTextChars` (`20000`, 500–80000), `includeLinks` (`true`), `includeInteractive` (`true`) | No | Scans document + open Shadow DOM; returns `title`, `url`, `viewport`, `headings` (max 40), `text`, `textTruncated`, `links` (max 60), `interactive` (max 150 with `e1`..`eN` refs, password values redacted), and `pdfEmbeds` |
-| `browser_screenshot` | `screenshot` | `tabId`, `fullPage` (`false`), `format` (`"jpeg"` \| `"png"`), `quality` (`75`, 20–95) | Visible active tab: **No**; Full-page / background tab: **Yes** | Captures beyond viewport up to `2560 × 12000` CSS px; uploads via binary chunks if > 400k base64 chars |
-| `browser_click` | `click` | `tabId`, `ref`, `selector`, `text`, `x`, `y`, `button` (`"left"` \| `"right"` \| `"middle"`), `clickCount` (`1`–`3`) | Yes | Scrolls target to center first (supports open Shadow DOM); dispatches `mouseMoved` + `mousePressed` + `mouseReleased` |
-| `browser_type` | `type_text` | `text*`, `tabId`, `ref`, `selector`, `clear` (`false`), `pressEnter` (`false`) | Yes | Clicks target to focus, optionally sends `Ctrl/Cmd+A` + `Backspace`, types via `Input.insertText` |
+| `browser_screenshot` | `screenshot` | `tabId`, `fullPage` (`false`), `format` (`"jpeg"` \| `"png"`), `quality` (`75`, 20–95) | Visible active tab: **No**; Full-page / background tab: **Yes** | Temporarily hides visual agent cursor overlay before capture (when enabled); captures beyond viewport up to `2560 × 12000` CSS px; uploads via binary chunks if > 400k base64 chars |
+| `browser_click` | `click` | `tabId`, `ref`, `selector`, `text`, `x`, `y`, `button` (`"left"` \| `"right"` \| `"middle"`), `clickCount` (`1`–`3`) | Yes | Scrolls target to center first (supports open Shadow DOM); glides visual Shadow DOM cursor + highlights element box + plays click ripple; dispatches `mouseMoved` + `mousePressed` + `mouseReleased` |
+| `browser_type` | `type_text` | `text*`, `tabId`, `ref`, `selector`, `clear` (`false`), `pressEnter` (`false`) | Yes | Glides cursor & highlights target, clicks to focus, optionally sends `Ctrl/Cmd+A` + `Backspace`, types via `Input.insertText` |
 | `browser_press_key` | `press_key` | `key*`, `tabId` | Yes | Supports `Enter`, `Tab`, `Escape`/`Esc`, `Backspace`, `Delete`, `Space`, arrows, `Home`, `End`, `PageUp`, `PageDown`, and combos like `Control+a`, `Meta+k`, `Shift+Tab` |
-| `browser_select_option` | `select_option` | `value*`, `tabId`, `ref`, `selector` | No | Matches `<select>` by value, exact label (case-insensitive), or substring; uses native setter + `input`/`change` events |
-| `browser_fill_form` | `fill_form` | `fields*` (`[{ ref, selector, type, value }]`), `tabId`, `submitRef`, `submitSelector` | Only if `submitRef`/`submitSelector` set | Fills text, textarea, contenteditable, select, checkbox, and radio fields in one round-trip, then optionally clicks submit |
-| `browser_scroll` | `scroll` | `tabId`, `direction` (`"down"` \| `"up"` \| `"top"` \| `"bottom"`), `amount` (`600`), `ref`, `selector` | No | Returns `{ ok, scrollX, scrollY, innerHeight, scrollHeight }` |
+| `browser_select_option` | `select_option` | `value*`, `tabId`, `ref`, `selector` | No | Matches `<select>` by value, exact label (case-insensitive), or substring; highlights target and uses native setter + `input`/`change` events |
+| `browser_fill_form` | `fill_form` | `fields*` (`[{ ref, selector, type, value }]`), `tabId`, `submitRef`, `submitSelector` | Only if `submitRef`/`submitSelector` set | Fills text, textarea, contenteditable, select, checkbox, and radio fields in one round-trip, highlights progress, then optionally glides & clicks submit |
+| `browser_scroll` | `scroll` | `tabId`, `direction` (`"down"` \| `"up"` \| `"top"` \| `"bottom"`), `amount` (`600`), `ref`, `selector` | No | Returns `{ ok, scrollX, scrollY, innerHeight, scrollHeight, rect? }` |
 | `browser_wait_for` | `wait_for` | `tabId`, `selector`, `text`, `urlIncludes`, `timeoutMs` (`15000`, 500–60000) | No | Polls every 400 ms (re-checking denylist on every iteration) until all specified conditions match |
 | `browser_fetch_pdf` | `fetch_pdf` | `tabId`, `url`, `maxBytes` (`26214400` = 25 MiB, max 29 MiB) | No | Discovers PDF URL (handles Chrome PDF viewer, embedded PDFs, `blob:` URLs); re-checks denylist after redirects; **strictly requires `%PDF` magic header**; uploads 512 KiB raw binary chunks (3× concurrency) |
 | `browser_eval_js` | `eval_js` | `code*`, `tabId` | Yes | **Disabled by default** — requires toggling *Allow arbitrary JS eval* in popup Safety tab |
-| `browser_detach_debugger` | `detach_debugger` | `tabId` | Clears it | Detaches specified tab (or all attached tabs via session storage + `chrome.debugger.getTargets()`); works even when paused |
+| `browser_detach_debugger` | `detach_debugger` | `tabId` | Clears it | Detaches specified tab (or all attached tabs via session storage + `chrome.debugger.getTargets()`) **and clears the visual agent cursor overlay**; works even when paused |
+
+*(Internal utility action: `clear_overlay` — callable via `node bridge-cli.mjs clear-overlay [--tab ID]` or `POST /api/command` to remove the visual cursor overlay without detaching the debugger; works even when paused.)*
 
 ---
 
@@ -769,8 +966,10 @@ Zero-dependency Node.js 22 CLI client. Supports boolean flags in any position, `
 ```bash
 node bridge-cli.mjs status [--no-live]
 node bridge-cli.mjs tabs
-node bridge-cli.mjs open <url> [--no-wait] [--background]
-node bridge-cli.mjs navigate <url> [--tab ID] [--no-wait]
+node bridge-cli.mjs open <url> [--no-wait] [--background] [--no-group] [--group-title NAME] [--group-color COLOR]
+node bridge-cli.mjs navigate <url> [--tab ID] [--no-wait] [--no-group] [--group-title NAME] [--group-color COLOR]
+node bridge-cli.mjs group [--tabs ID1,ID2 | --tab ID] [--group-id ID] [--title NAME] [--color COLOR] [--collapsed | --expanded]
+node bridge-cli.mjs ungroup [--tabs ID1,ID2 | --tab ID] [--all]
 node bridge-cli.mjs activate <tabId>
 node bridge-cli.mjs close <tabId>
 node bridge-cli.mjs content [--tab ID] [--max-chars N]
@@ -784,6 +983,7 @@ node bridge-cli.mjs fill-form --json '<fieldsJson>' [--tab ID] [--submit-ref e10
 node bridge-cli.mjs wait [--tab ID] [--selector CSS] [--text TEXT] [--url-includes STR] [--timeout 15000]
 node bridge-cli.mjs pdf [--tab ID] [--url URL] [--out document.pdf | --no-out]
 node bridge-cli.mjs eval <code> [--tab ID]
+node bridge-cli.mjs clear-overlay [--tab ID]
 node bridge-cli.mjs detach [--tab ID]
 node bridge-cli.mjs raw <action> '<paramsJson>'
 ```
@@ -792,10 +992,10 @@ node bridge-cli.mjs raw <action> '<paramsJson>'
 
 ## Common Workflows
 
-### 1. Inspect a page & click through a form
+### 1. Open task tabs in a named group, interact with visual cursor, capture clean screenshot & clean up
 
 ```bash
-node bridge-cli.mjs tabs
+node bridge-cli.mjs open "https://en.wikipedia.org/wiki/Main_Page" --group-title "Research" --group-color purple
 node bridge-cli.mjs content --tab 12345
 # Review interactive refs from output, then fill & submit:
 node bridge-cli.mjs fill-form --tab 12345 \
@@ -803,6 +1003,7 @@ node bridge-cli.mjs fill-form --tab 12345 \
   --submit-ref e8
 node bridge-cli.mjs wait --tab 12345 --text "Thank you"
 node bridge-cli.mjs screenshot --tab 12345 --out confirmation.jpg
+node bridge-cli.mjs ungroup
 node bridge-cli.mjs detach --tab 12345
 ```
 
@@ -863,7 +1064,11 @@ Because this bridge connects your live browser session (including cookies and au
 - **`eval_js` disabled by default:** Arbitrary JavaScript execution requires explicitly checking **Allow arbitrary JS eval** in the popup **Safety** tab.
 - **One-click Pause:** Immediately rejects all actions except `get_status` and `detach_debugger` without tearing down the WebSocket.
 - **Live Activity Log:** Shows the last 25 commands (action, target, timestamp, duration, error) inside the extension popup.
-- **MV3-resilient auto-detach debugger:** `chrome.debugger` tracks attached tabs in `chrome.storage.session` and schedules `chrome.alarms` auto-detach after 2 minutes idle (surviving service worker restarts), or detaches instantly via **Detach**.
+- **MV3-resilient auto-detach debugger & overlay cleanup:** `chrome.debugger` tracks attached tabs in `chrome.storage.session` and schedules `chrome.alarms` auto-detach after 2 minutes idle (surviving service worker restarts), clearing both the yellow debugging banner and the Shadow DOM agent cursor overlay.
+- **User-controlled UX guardrails (v1.1.0):**
+  - Auto-grouping skips `antigravity.google.com`, pinned tabs, and any tab already placed inside a user-created tab group; explicit `group_tabs` / `ungroup_tabs` enforce the URL denylist on every target tab.
+  - **Follow Agent** defaults to **OFF** and can only be toggled locally by the user in the extension popup (agents can inspect `followAgent` in `status` but cannot forcibly enable tab-stealing remotely).
+  - The visual cursor overlay is rendered inside a `pointer-events: none` Shadow DOM host (zero click interception, auto-hidden during screenshots, auto-removed after 8s idle).
 
 ### 4. Ephemeral Blob Storage
 - PDFs and large screenshots stored in `BridgeHub` SQLite are deleted:
@@ -910,6 +1115,9 @@ Because this bridge connects your live browser session (including cookies and au
 | Snapshot max headings / links / refs | `40` / `60` / `150` (includes open Shadow DOM) | `extension/page-tools.js` |
 | Activity log entries retained | `25` | `extension/background.js` (`MAX_LOG_ENTRIES`) |
 | Debugger auto-detach idle alarm | `2 minutes` (toggleable, survives SW restart) | `extension/cdp.js` / `background.js` |
+| Tab group title max length | `32` chars (default `"Antigravity"`) | `extension/tab-groups.js` |
+| Visual cursor glide duration | Default `200 ms` (clamped `0–400 ms`) | `extension/background.js` / `agent-overlay.js` |
+| Visual overlay idle auto-fade | `8,000 ms` (clamped `1.5–60 s`) | `extension/agent-overlay.js` |
 
 ### Cloudflare Workers Free Plan Compatibility
 
@@ -945,7 +1153,12 @@ Quick fixes for the most common issues during deployment, extension pairing, aut
 | `PDF exceeds maxBytes` / HTTP `413` | PDF larger than 25 MiB default or 30 MiB relay cap | Pass a larger `maxBytes` (up to `30408704` = 29 MiB) for 25–29 MiB PDFs. Files > 30 MiB exceed the DO SQLite limit. |
 | `HTTP 404 Blob not found or expired` | Blob was already deleted after reading or exceeded 30-min TTL | Re-run `browser_fetch_pdf` / `node bridge-cli.mjs pdf`. |
 | `Cannot access contents of the page` / restricted page | Trying to script `chrome://`, Chrome Web Store, or `brave://` | Chromium forbids extensions from scripting browser-internal pages and the Web Store; navigate to a normal `http(s)://` page first. |
-| Yellow *"started debugging this browser"* bar won't go away | `chrome.debugger` still attached after a click/type/full-page screenshot | Click **Detach** in the popup (or call `detach`), or wait 2 minutes for MV3 alarm auto-detach. |
+| Yellow *"started debugging this browser"* bar won't go away | `chrome.debugger` still attached after a click/type/full-page screenshot | Click **Detach** in the popup (or call `detach`), or wait 2 minutes for MV3 alarm auto-detach. Both the debugging banner and visual cursor overlay clear together. |
+| `Unknown browser action: group_tabs` or tabs aren't auto-grouping after deploy | Brave/Chrome is still running `v1.0.0` of the unpacked extension | Extract `antigravity-browser-extension-v1.1.0.zip` over your extension folder and click **Reload (↻)** in `brave://extensions` / `chrome://extensions` (required for the new `"tabGroups"` permission). Confirm `status` reports `extensionVersion: "1.1.0"`. |
+| A specific tab was NOT auto-grouped | By design: pinned tabs, `antigravity.google.com`, and tabs already in your own manual tab groups are skipped | Expected guardrail. Use explicit `node bridge-cli.mjs group --tab <ID> --title "..."` if you intentionally want to move a tab into a group (pinned tabs still cannot be grouped by Chromium). |
+| Tab group shows color chip in Brave, but title text appears blank until hovered/clicked | Older Brave tab-strip repaint bug (`brave/brave-browser#52949` on Chromium ~145) | Update Brave to latest Chromium 159+ build; internally the title is set (`tabs` command shows it), and clicking the chip repaints immediately. |
+| Visual agent cursor doesn't appear on a PDF tab or `brave://` page | Browser security sandbox prevents scripting Chrome's PDF viewer iframe, Chrome Web Store, and `brave://` / `chrome://` pages | Expected browser limit; automation/PDF fetching still works normally, and the visual cursor renders on standard `http(s)://` pages. |
+| Browser keeps switching tabs (or never switches tabs) while agent runs | **Follow Agent** toggle in the extension popup controls tab activation | Open the popup and click the **Follow Agent: OFF / ON** chip (OFF by default so typing in `antigravity.google.com` isn't interrupted; click ON when watching live). |
 
 ---
 

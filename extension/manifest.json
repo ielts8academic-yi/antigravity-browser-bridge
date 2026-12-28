@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Antigravity Browser Bridge",
-  "version": "1.0.0",
-  "description": "Connects your Chrome or Brave browser to any Antigravity account through your own free Cloudflare Workers relay (browse, screenshots, PDFs, clicking/typing/forms).",
+  "version": "1.1.0",
+  "description": "Connects your Chrome or Brave browser to any Antigravity account through your own free Cloudflare Workers relay (auto tab groups, visual agent cursor, screenshots, PDFs, clicking/typing/forms).",
   "permissions": [
     "tabs",
+    "tabGroups",
     "activeTab",
     "scripting",
     "debugger",

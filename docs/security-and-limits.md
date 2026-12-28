@@ -38,7 +38,11 @@ Because this bridge connects your live browser session (including cookies and au
 - **`eval_js` disabled by default:** Arbitrary JavaScript execution requires explicitly checking **Allow arbitrary JS eval** in the popup **Safety** tab.
 - **One-click Pause:** Immediately rejects all actions except `get_status` and `detach_debugger` without tearing down the WebSocket.
 - **Live Activity Log:** Shows the last 25 commands (action, target, timestamp, duration, error) inside the extension popup.
-- **MV3-resilient auto-detach debugger:** `chrome.debugger` tracks attached tabs in `chrome.storage.session` and schedules `chrome.alarms` auto-detach after 2 minutes idle (surviving service worker restarts), or detaches instantly via **Detach**.
+- **MV3-resilient auto-detach debugger & overlay cleanup:** `chrome.debugger` tracks attached tabs in `chrome.storage.session` and schedules `chrome.alarms` auto-detach after 2 minutes idle (surviving service worker restarts), clearing both the yellow debugging banner and the Shadow DOM agent cursor overlay.
+- **User-controlled UX guardrails (v1.1.0):**
+  - Auto-grouping skips `antigravity.google.com`, pinned tabs, and any tab already placed inside a user-created tab group; explicit `group_tabs` / `ungroup_tabs` enforce the URL denylist on every target tab.
+  - **Follow Agent** defaults to **OFF** and can only be toggled locally by the user in the extension popup (agents can inspect `followAgent` in `status` but cannot forcibly enable tab-stealing remotely).
+  - The visual cursor overlay is rendered inside a `pointer-events: none` Shadow DOM host (zero click interception, auto-hidden during screenshots, auto-removed after 8s idle).
 
 ### 4. Ephemeral Blob Storage
 - PDFs and large screenshots stored in `BridgeHub` SQLite are deleted:
@@ -85,6 +89,9 @@ Because this bridge connects your live browser session (including cookies and au
 | Snapshot max headings / links / refs | `40` / `60` / `150` (includes open Shadow DOM) | `extension/page-tools.js` |
 | Activity log entries retained | `25` | `extension/background.js` (`MAX_LOG_ENTRIES`) |
 | Debugger auto-detach idle alarm | `2 minutes` (toggleable, survives SW restart) | `extension/cdp.js` / `background.js` |
+| Tab group title max length | `32` chars (default `"Antigravity"`) | `extension/tab-groups.js` |
+| Visual cursor glide duration | Default `200 ms` (clamped `0–400 ms`) | `extension/background.js` / `agent-overlay.js` |
+| Visual overlay idle auto-fade | `8,000 ms` (clamped `1.5–60 s`) | `extension/agent-overlay.js` |
 
 ### Cloudflare Workers Free Plan Compatibility
 

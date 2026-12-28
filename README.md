@@ -7,9 +7,10 @@ Because **you** own the relay URL and secret token, it is **not tied to a single
 ## Detailed Documentation
 
 - **[Documentation Index](docs/INDEX.md)** — Reading paths and project file layout
+- **[Tab Groups & Visual Agent Cursor (v1.1.0)](docs/tab-groups-and-agent-cursor.md)** — Smart Auto-Group, optional task group names, Shadow DOM agent cursor/focus highlight, and opt-in Follow Agent mode
 - **[Architecture & Design](docs/architecture.md)** — Sequence diagrams, WebSocket Hibernation, chunked PDF pipeline, and ref mapping
 - **[Setup & Deployment](docs/setup-and-deployment.md)** — Cloudflare free deploy, Chrome/Brave setup, multi-room, and connecting multiple Antigravity accounts
-- **[API, MCP & Tools Reference](docs/api-and-tools-reference.md)** — HTTP endpoints, WS frames/close codes, all 18 MCP tools, and CLI recipes
+- **[API, MCP & Tools Reference](docs/api-and-tools-reference.md)** — HTTP endpoints, WS frames/close codes, all 20 MCP tools, and CLI recipes
 - **[Security, Privacy & Limits](docs/security-and-limits.md)** — Token separation, denylist rules, DLP guidance, and exact hardcoded/free-tier limits
 - **[Troubleshooting & Operations](docs/troubleshooting.md)** — Symptom-to-fix table, PDF/React quirks, live logs, and upgrades
 
@@ -21,14 +22,16 @@ Because **you** own the relay URL and secret token, it is **not tied to a single
   - WebSocket Hibernation API + edge `ping`/`pong` auto-response (stays well within the Workers Free plan)
   - Constant-time token verification (`RELAY_TOKEN`, plus optional separate `AGENT_TOKEN`)
   - Chunked PDF/screenshot storage in SQLite (auto-expires after 30 minutes via alarm — no R2 / no credit card needed)
-  - Stateless **Streamable HTTP MCP server** at `/mcp` + REST API at `/api/*`
-- `extension/` — Zero-build-step Chrome/Brave **Manifest V3** extension:
+  - Stateless **Streamable HTTP MCP server** at `/mcp` (20 tools) + REST API at `/api/*`
+- `extension/` — Zero-build-step Chrome/Brave **Manifest V3** extension (`v1.1.0`):
   - Browse & tab management (`list_tabs`, `open_tab`, `navigate`, `activate_tab`, `close_tab`)
+  - **Smart Auto-Group (`tab-groups.js`):** Automatically groups agent tabs into a colored `Antigravity` tab group (skipping `antigravity.google.com`, pinned tabs, and your own manual groups), plus optional task group names and explicit `group_tabs` / `ungroup_tabs`
+  - **Visual Agent Cursor (`agent-overlay.js`):** Snappy Shadow DOM pointer (~200 ms glide), click ripple, element focus box, viewport glow + status pill (auto-hidden during screenshots, cleared on `detach`), plus 1-click **Follow Agent** toggle (OFF by default)
   - Page inspection with indexed element refs (`e1`, `e2`, ...) for reliable clicking/typing
   - Real mouse clicks, keyboard typing/shortcuts, dropdowns, batch form filling via `chrome.debugger`
   - Visible & full-page screenshots (`captureVisibleTab` fast path + CDP full-page)
   - Authenticated PDF fetching (including portals behind SSO/cookies, embedded PDFs, and `blob:` PDFs)
-  - Popup UI with Connect/Pause/Detach controls, Domain Denylist, `eval_js` toggle (OFF by default), live Activity Log, and one-click Share snippets
+  - Popup UI with Connect/Pause/Detach, Follow Agent & Ungroup quick strip, Relay/Agent/Safety/Activity/Share tabs
 - `agent-kit/` — Portable multi-account tools:
   - `bridge-cli.mjs` — Zero-dependency Node.js 22 CLI (works with Antigravity **Network Secrets** or env vars)
   - `mcp-stdio.mjs` — Optional zero-dependency stdio MCP wrapper for local CLI/IDE use

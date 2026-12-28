@@ -22,11 +22,20 @@
   <div class="quick-actions">
     <button id="connectToggleBtn" class="btn primary">Connect</button>
     <button id="pauseBtn" class="btn secondary">Pause</button>
-    <button id="detachBtn" class="btn ghost" title="Dismiss Chrome debugging bar">Detach</button>
+    <button id="detachBtn" class="btn ghost" title="Dismiss Chrome debugging bar and visual cursor">Detach</button>
+  </div>
+
+  <div class="quick-strip">
+    <button id="followAgentBtn" class="chip-btn" title="Auto-switch to whichever tab the agent is currently working on">
+      <span class="chip-dot"></span>
+      <span id="followAgentLabel">Follow Agent: OFF</span>
+    </button>
+    <button id="ungroupBtn" class="chip-btn ghost-chip" title="Ungroup all tabs in Antigravity-managed tab groups">Ungroup Tabs</button>
   </div>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="setup">Relay</button>
+    <button class="tab" data-tab="agent">Agent</button>
     <button class="tab" data-tab="safety">Safety</button>
     <button class="tab" data-tab="activity">Activity</button>
     <button class="tab" data-tab="share">Share</button>
@@ -57,6 +66,65 @@
         <button id="testBtn" class="btn secondary">Test</button>
       </div>
       <p id="testResult" class="hint"></p>
+    </section>
+
+    <section id="tab-agent" class="panel">
+      <label class="toggle-row">
+        <div>
+          <strong>Auto-group agent tabs</strong>
+          <small>Places agent-opened &amp; ungrouped work tabs into a colored tab group (skips Antigravity, pinned, and your groups)</small>
+        </div>
+        <input id="autoGroupTabs" type="checkbox" checked />
+      </label>
+
+      <div class="field-grid">
+        <label class="field">
+          <span>Default Group Name</span>
+          <input id="defaultGroupTitle" type="text" maxlength="32" placeholder="Antigravity" spellcheck="false" />
+        </label>
+
+        <label class="field">
+          <span>Group Color</span>
+          <select id="defaultGroupColor">
+            <option value="blue">Blue</option>
+            <option value="purple">Purple</option>
+            <option value="cyan">Cyan</option>
+            <option value="green">Green</option>
+            <option value="orange">Orange</option>
+            <option value="pink">Pink</option>
+            <option value="yellow">Yellow</option>
+            <option value="red">Red</option>
+            <option value="grey">Grey</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="toggle-row">
+        <div>
+          <strong>Visual agent cursor &amp; focus box</strong>
+          <small>Shows animated pointer, click ripple, target highlight, and status pill in-page</small>
+        </div>
+        <input id="showAgentCursor" type="checkbox" checked />
+      </label>
+
+      <label class="toggle-row">
+        <div>
+          <strong>Hide overlay in screenshots</strong>
+          <small>Temporarily hides cursor &amp; border before capturing screenshots</small>
+        </div>
+        <input id="hideOverlayInScreenshots" type="checkbox" checked />
+      </label>
+
+      <label class="field">
+        <span>Cursor Glide Speed <small id="cursorGlideLabel">(200 ms)</small></span>
+        <input id="cursorGlideMs" type="range" min="0" max="400" step="20" value="200" />
+      </label>
+
+      <div class="row-actions">
+        <button id="saveAgentBtn" class="btn primary">Save Agent UX</button>
+        <button id="clearOverlayBtn" class="btn secondary" type="button">Clear Cursor</button>
+      </div>
+      <p id="agentSaved" class="hint"></p>
     </section>
 
     <section id="tab-safety" class="panel">

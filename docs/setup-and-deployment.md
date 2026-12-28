@@ -91,9 +91,13 @@ Click the extension icon → open the **Relay** tab:
 - Click **Save & Connect**.
 - Click **Test** to verify HTTP authentication against `/api/status`.
 
-#### Popup Tabs Overview
+#### Popup Tabs & Quick Strip Overview
 
+- **Quick Strip (below Connect / Pause / Detach):**
+  - **Follow Agent: OFF / ON:** 1-click toggle (OFF by default) — when ON, automatically activates whichever tab the agent is currently working on.
+  - **Ungroup Tabs:** 1-click cleanup that ungroups all tabs inside Antigravity-managed tab groups.
 - **Relay:** URL, token, room, Save & Connect, Test.
+- **Agent:** Auto-group toggle (ON by default), Default Group Name (`Antigravity`) & Color (`Blue`), Visual Agent Cursor toggle (ON by default), Hide overlay in screenshots toggle (ON by default), Cursor Glide Speed slider (`0–400 ms`, default `200 ms`), and **Clear Cursor** button.
 - **Safety:** Editable Domain / URL Prefix Denylist (one rule per line; supports bare domains, `https://host/path`, `host/path`, `scheme://`, and `*` wildcards), **Allow arbitrary JS eval** toggle (default OFF), and **Auto-detach debugger** toggle (default ON, 2 min idle, MV3 alarm-backed).
 - **Activity:** Last 25 commands with timestamp, duration, ok/error status, and target summary.
 - **Share:** Copy-ready **Remote MCP Config**, **CLI / Env Variables**, and **curl Status Check** snippets with token placeholder.

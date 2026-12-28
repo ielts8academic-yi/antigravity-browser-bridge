@@ -139,40 +139,44 @@ Supported `protocolVersion` values: `2024-11-05`, `2025-03-26` (default), `2025-
 
 Supported JSON-RPC 2.0 methods:
 
-- `initialize` — Returns server info (`antigravity-browser-bridge` `1.0.0`), `capabilities: { tools: {} }`, and usage instructions.
+- `initialize` — Returns server info (`antigravity-browser-bridge` `1.1.0`), `capabilities: { tools: {} }`, and usage instructions.
 - `notifications/initialized` (or any notification without `id`) — Returns HTTP `202` with empty body.
 - `ping` — Returns `{}`.
-- `tools/list` — Returns all 18 tool schemas from `relay/src/tools.ts`.
+- `tools/list` — Returns all 20 tool schemas from `relay/src/tools.ts`.
 - `tools/call` — Dispatches to `BridgeHub`:
-  - `browser_status` queries `/internal/status?live=1`, returning DO connection state plus live `paused`, `allowEval`, and redacted `activeTab`.
+  - `browser_status` queries `/internal/status?live=1`, returning DO connection state plus live `paused`, `allowEval`, `autoGroupTabs`, `defaultGroupTitle`, `defaultGroupColor`, `showAgentCursor`, `cursorGlideMs`, `hideOverlayInScreenshots`, `followAgent`, `agentGroups`, and redacted `activeTab`.
   - `browser_screenshot` returns a text metadata block **plus** a native MCP `{ type: "image", data, mimeType }` block (fetching and deleting any temporary blob automatically).
   - `browser_fetch_pdf` enriches the returned JSON with `downloadUrl` (`<origin>/api/blob/:blobId[?room=...]`) and download instructions.
   - Action failures return `{ isError: true, content: [{ type: "text", text: "<error>" }] }`.
 
 ---
 
-## All 18 MCP Tools / Extension Actions
+## All 20 MCP Tools / Extension Actions
 
 | MCP Tool Name | Internal Action | Parameters (`*` = required) | Debugger Banner? | Notes |
 |---|---|---|---|---|
-| `browser_status` | `get_status` | *(none)* | No | Works even when paused; returns `connected`, `paused`, `allowEval`, browser name, and `activeTab` (redacted if denylisted) |
-| `browser_list_tabs` | `list_tabs` | *(none)* | No | Lists all open tabs across windows; denylisted tabs have `title` and `url` redacted (`blocked: true`) |
-| `browser_open_tab` | `open_tab` | `url*`, `active` (`true`), `waitForLoad` (`true`) | No | Allows `http://` and `https://` only; checked against denylist before open and redacted if redirected onto a blocked domain |
-| `browser_navigate` | `navigate` | `url*`, `tabId`, `waitForLoad` (`true`) | No | Checks both current tab and destination URL against denylist; waits up to 20s and redacts if redirected onto a blocked domain |
+| `browser_status` | `get_status` | *(none)* | No | Works even when paused; returns `connected`, `paused`, `allowEval`, `autoGroupTabs`, `showAgentCursor`, `followAgent`, `agentGroups`, browser name, and `activeTab` (redacted if denylisted) |
+| `browser_list_tabs` | `list_tabs` | *(none)* | No | Lists all open tabs across windows (including `groupId`) plus `groups` metadata; denylisted tabs have `title` and `url` redacted (`blocked: true`) |
+| `browser_open_tab` | `open_tab` | `url*`, `active` (`true`), `waitForLoad` (`true`), `group` (`true`), `groupTitle`, `groupColor` | No | Allows `http://` and `https://` only; auto-groups into `Antigravity` (or `groupTitle`/`groupColor`); checked against denylist before open and redacted if redirected onto a blocked domain |
+| `browser_navigate` | `navigate` | `url*`, `tabId`, `waitForLoad` (`true`), `group`, `groupTitle`, `groupColor` | No | Checks both current tab and destination URL against denylist; auto-groups ungrouped work tabs; waits up to 20s and redacts if redirected onto a blocked domain |
+| `browser_group_tabs` | `group_tabs` | `tabIds`, `tabId`, `groupId`, `title`, `color`, `collapsed` | No | Groups unpinned, denylist-allowed tabs in the same window into a named/colored group, or renames/recolors/collapses an existing `groupId` |
+| `browser_ungroup_tabs` | `ungroup_tabs` | `tabIds`, `tabId`, `agentOnly` (`true`) | No | Removes specified tabs from their groups, or ungroups all tabs inside Antigravity-managed groups when `tabIds` is omitted |
 | `browser_activate_tab` | `activate_tab` | `tabId*` | No | Brings allowed tab and its window to front (blocked on denylisted tabs) |
-| `browser_close_tab` | `close_tab` | `tabId*` | No | Detaches debugger if attached, then closes allowed tab (blocked on denylisted tabs) |
+| `browser_close_tab` | `close_tab` | `tabId*` | No | Clears visual overlay and detaches debugger if attached, then closes allowed tab (blocked on denylisted tabs) |
 | `browser_get_page_content` | `get_page_content` | `tabId`, `maxTextChars` (`20000`, 500–80000), `includeLinks` (`true`), `includeInteractive` (`true`) | No | Scans document + open Shadow DOM; returns `title`, `url`, `viewport`, `headings` (max 40), `text`, `textTruncated`, `links` (max 60), `interactive` (max 150 with `e1`..`eN` refs, password values redacted), and `pdfEmbeds` |
-| `browser_screenshot` | `screenshot` | `tabId`, `fullPage` (`false`), `format` (`"jpeg"` \| `"png"`), `quality` (`75`, 20–95) | Visible active tab: **No**; Full-page / background tab: **Yes** | Captures beyond viewport up to `2560 × 12000` CSS px; uploads via binary chunks if > 400k base64 chars |
-| `browser_click` | `click` | `tabId`, `ref`, `selector`, `text`, `x`, `y`, `button` (`"left"` \| `"right"` \| `"middle"`), `clickCount` (`1`–`3`) | Yes | Scrolls target to center first (supports open Shadow DOM); dispatches `mouseMoved` + `mousePressed` + `mouseReleased` |
-| `browser_type` | `type_text` | `text*`, `tabId`, `ref`, `selector`, `clear` (`false`), `pressEnter` (`false`) | Yes | Clicks target to focus, optionally sends `Ctrl/Cmd+A` + `Backspace`, types via `Input.insertText` |
+| `browser_screenshot` | `screenshot` | `tabId`, `fullPage` (`false`), `format` (`"jpeg"` \| `"png"`), `quality` (`75`, 20–95) | Visible active tab: **No**; Full-page / background tab: **Yes** | Temporarily hides visual agent cursor overlay before capture (when enabled); captures beyond viewport up to `2560 × 12000` CSS px; uploads via binary chunks if > 400k base64 chars |
+| `browser_click` | `click` | `tabId`, `ref`, `selector`, `text`, `x`, `y`, `button` (`"left"` \| `"right"` \| `"middle"`), `clickCount` (`1`–`3`) | Yes | Scrolls target to center first (supports open Shadow DOM); glides visual Shadow DOM cursor + highlights element box + plays click ripple; dispatches `mouseMoved` + `mousePressed` + `mouseReleased` |
+| `browser_type` | `type_text` | `text*`, `tabId`, `ref`, `selector`, `clear` (`false`), `pressEnter` (`false`) | Yes | Glides cursor & highlights target, clicks to focus, optionally sends `Ctrl/Cmd+A` + `Backspace`, types via `Input.insertText` |
 | `browser_press_key` | `press_key` | `key*`, `tabId` | Yes | Supports `Enter`, `Tab`, `Escape`/`Esc`, `Backspace`, `Delete`, `Space`, arrows, `Home`, `End`, `PageUp`, `PageDown`, and combos like `Control+a`, `Meta+k`, `Shift+Tab` |
-| `browser_select_option` | `select_option` | `value*`, `tabId`, `ref`, `selector` | No | Matches `<select>` by value, exact label (case-insensitive), or substring; uses native setter + `input`/`change` events |
-| `browser_fill_form` | `fill_form` | `fields*` (`[{ ref, selector, type, value }]`), `tabId`, `submitRef`, `submitSelector` | Only if `submitRef`/`submitSelector` set | Fills text, textarea, contenteditable, select, checkbox, and radio fields in one round-trip, then optionally clicks submit |
-| `browser_scroll` | `scroll` | `tabId`, `direction` (`"down"` \| `"up"` \| `"top"` \| `"bottom"`), `amount` (`600`), `ref`, `selector` | No | Returns `{ ok, scrollX, scrollY, innerHeight, scrollHeight }` |
+| `browser_select_option` | `select_option` | `value*`, `tabId`, `ref`, `selector` | No | Matches `<select>` by value, exact label (case-insensitive), or substring; highlights target and uses native setter + `input`/`change` events |
+| `browser_fill_form` | `fill_form` | `fields*` (`[{ ref, selector, type, value }]`), `tabId`, `submitRef`, `submitSelector` | Only if `submitRef`/`submitSelector` set | Fills text, textarea, contenteditable, select, checkbox, and radio fields in one round-trip, highlights progress, then optionally glides & clicks submit |
+| `browser_scroll` | `scroll` | `tabId`, `direction` (`"down"` \| `"up"` \| `"top"` \| `"bottom"`), `amount` (`600`), `ref`, `selector` | No | Returns `{ ok, scrollX, scrollY, innerHeight, scrollHeight, rect? }` |
 | `browser_wait_for` | `wait_for` | `tabId`, `selector`, `text`, `urlIncludes`, `timeoutMs` (`15000`, 500–60000) | No | Polls every 400 ms (re-checking denylist on every iteration) until all specified conditions match |
 | `browser_fetch_pdf` | `fetch_pdf` | `tabId`, `url`, `maxBytes` (`26214400` = 25 MiB, max 29 MiB) | No | Discovers PDF URL (handles Chrome PDF viewer, embedded PDFs, `blob:` URLs); re-checks denylist after redirects; **strictly requires `%PDF` magic header**; uploads 512 KiB raw binary chunks (3× concurrency) |
 | `browser_eval_js` | `eval_js` | `code*`, `tabId` | Yes | **Disabled by default** — requires toggling *Allow arbitrary JS eval* in popup Safety tab |
-| `browser_detach_debugger` | `detach_debugger` | `tabId` | Clears it | Detaches specified tab (or all attached tabs via session storage + `chrome.debugger.getTargets()`); works even when paused |
+| `browser_detach_debugger` | `detach_debugger` | `tabId` | Clears it | Detaches specified tab (or all attached tabs via session storage + `chrome.debugger.getTargets()`) **and clears the visual agent cursor overlay**; works even when paused |
+
+*(Internal utility action: `clear_overlay` — callable via `node bridge-cli.mjs clear-overlay [--tab ID]` or `POST /api/command` to remove the visual cursor overlay without detaching the debugger; works even when paused.)*
 
 ---
 
@@ -193,8 +197,10 @@ Zero-dependency Node.js 22 CLI client. Supports boolean flags in any position, `
 ```bash
 node bridge-cli.mjs status [--no-live]
 node bridge-cli.mjs tabs
-node bridge-cli.mjs open <url> [--no-wait] [--background]
-node bridge-cli.mjs navigate <url> [--tab ID] [--no-wait]
+node bridge-cli.mjs open <url> [--no-wait] [--background] [--no-group] [--group-title NAME] [--group-color COLOR]
+node bridge-cli.mjs navigate <url> [--tab ID] [--no-wait] [--no-group] [--group-title NAME] [--group-color COLOR]
+node bridge-cli.mjs group [--tabs ID1,ID2 | --tab ID] [--group-id ID] [--title NAME] [--color COLOR] [--collapsed | --expanded]
+node bridge-cli.mjs ungroup [--tabs ID1,ID2 | --tab ID] [--all]
 node bridge-cli.mjs activate <tabId>
 node bridge-cli.mjs close <tabId>
 node bridge-cli.mjs content [--tab ID] [--max-chars N]
@@ -208,6 +214,7 @@ node bridge-cli.mjs fill-form --json '<fieldsJson>' [--tab ID] [--submit-ref e10
 node bridge-cli.mjs wait [--tab ID] [--selector CSS] [--text TEXT] [--url-includes STR] [--timeout 15000]
 node bridge-cli.mjs pdf [--tab ID] [--url URL] [--out document.pdf | --no-out]
 node bridge-cli.mjs eval <code> [--tab ID]
+node bridge-cli.mjs clear-overlay [--tab ID]
 node bridge-cli.mjs detach [--tab ID]
 node bridge-cli.mjs raw <action> '<paramsJson>'
 ```
@@ -216,10 +223,10 @@ node bridge-cli.mjs raw <action> '<paramsJson>'
 
 ## Common Workflows
 
-### 1. Inspect a page & click through a form
+### 1. Open task tabs in a named group, interact with visual cursor, capture clean screenshot & clean up
 
 ```bash
-node bridge-cli.mjs tabs
+node bridge-cli.mjs open "https://en.wikipedia.org/wiki/Main_Page" --group-title "Research" --group-color purple
 node bridge-cli.mjs content --tab 12345
 # Review interactive refs from output, then fill & submit:
 node bridge-cli.mjs fill-form --tab 12345 \
@@ -227,6 +234,7 @@ node bridge-cli.mjs fill-form --tab 12345 \
   --submit-ref e8
 node bridge-cli.mjs wait --tab 12345 --text "Thank you"
 node bridge-cli.mjs screenshot --tab 12345 --out confirmation.jpg
+node bridge-cli.mjs ungroup
 node bridge-cli.mjs detach --tab 12345
 ```
 

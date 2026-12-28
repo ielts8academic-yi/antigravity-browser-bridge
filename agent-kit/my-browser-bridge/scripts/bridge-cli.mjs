@@ -14,8 +14,21 @@ const BOOLEAN_FLAGS = new Set([
   "enter",
   "no-live",
   "no-out",
+  "no-group",
+  "collapsed",
+  "expanded",
+  "all",
   "help",
 ]);
+
+function parseTabIdList(raw) {
+  if (!raw) return undefined;
+  const ids = String(raw)
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n));
+  return ids.length > 0 ? ids : undefined;
+}
 
 function getEnvConfig() {
   return {
@@ -149,7 +162,7 @@ async function downloadBlob(cfg, blobId, outPath) {
 }
 
 function printHelp() {
-  console.log(`Antigravity Browser Bridge CLI
+  console.log(`Antigravity Browser Bridge CLI (v1.1.0)
 
 Env vars:
   BRIDGE_URL     Relay URL (required), e.g. https://antigravity-browser-bridge.you.workers.dev
@@ -159,8 +172,10 @@ Env vars:
 Commands:
   status [--no-live]
   tabs
-  open <url> [--no-wait] [--background]
-  navigate <url> [--tab ID] [--no-wait]
+  open <url> [--no-wait] [--background] [--no-group] [--group-title NAME] [--group-color COLOR]
+  navigate <url> [--tab ID] [--no-wait] [--no-group] [--group-title NAME] [--group-color COLOR]
+  group [--tabs ID1,ID2 | --tab ID] [--group-id ID] [--title NAME] [--color COLOR] [--collapsed | --expanded]
+  ungroup [--tabs ID1,ID2 | --tab ID] [--all]
   activate <tabId>
   close <tabId>
   content [--tab ID] [--max-chars N]
@@ -174,6 +189,7 @@ Commands:
   wait [--tab ID] [--selector CSS] [--text TEXT] [--url-includes STR] [--timeout 15000]
   pdf [--tab ID] [--url URL] [--out document.pdf | --no-out]
   eval <code> [--tab ID]
+  clear-overlay [--tab ID]
   detach [--tab ID]
   raw <action> '<paramsJson>'
 `);
@@ -199,6 +215,11 @@ async function main() {
   }
 
   const tabId = flags.tab !== undefined ? Number(flags.tab) : undefined;
+  const groupParams = {
+    ...(flags["no-group"] ? { group: false } : {}),
+    ...(flags["group-title"] ? { groupTitle: String(flags["group-title"]) } : {}),
+    ...(flags["group-color"] ? { groupColor: String(flags["group-color"]) } : {}),
+  };
 
   let result;
   switch (cmd) {
@@ -213,6 +234,7 @@ async function main() {
         url: positional[0],
         active: !flags.background,
         waitForLoad: !flags["no-wait"],
+        ...groupParams,
       });
       break;
     case "navigate":
@@ -220,6 +242,24 @@ async function main() {
         url: positional[0],
         tabId,
         waitForLoad: !flags["no-wait"],
+        ...groupParams,
+      });
+      break;
+    case "group":
+      result = await apiCommand(cfg, "group_tabs", {
+        tabIds: parseTabIdList(flags.tabs),
+        tabId,
+        groupId: flags["group-id"] !== undefined ? Number(flags["group-id"]) : undefined,
+        title: flags.title ? String(flags.title) : flags["group-title"] ? String(flags["group-title"]) : undefined,
+        color: flags.color ? String(flags.color) : flags["group-color"] ? String(flags["group-color"]) : undefined,
+        collapsed: flags.collapsed ? true : flags.expanded ? false : undefined,
+      });
+      break;
+    case "ungroup":
+      result = await apiCommand(cfg, "ungroup_tabs", {
+        tabIds: parseTabIdList(flags.tabs),
+        tabId,
+        agentOnly: !flags.all,
       });
       break;
     case "activate":
@@ -232,6 +272,7 @@ async function main() {
       result = await apiCommand(cfg, "get_page_content", {
         tabId,
         maxTextChars: flags["max-chars"] ? Number(flags["max-chars"]) : undefined,
+        ...groupParams,
       });
       break;
     case "screenshot": {
@@ -272,6 +313,7 @@ async function main() {
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         button: flags.button,
         clickCount: flags.count !== undefined ? Number(flags.count) : undefined,
+        ...groupParams,
       });
       break;
     case "type":
@@ -282,10 +324,11 @@ async function main() {
         selector: flags.selector,
         clear: Boolean(flags.clear),
         pressEnter: Boolean(flags.enter),
+        ...groupParams,
       });
       break;
     case "press":
-      result = await apiCommand(cfg, "press_key", { tabId, key: positional[0] });
+      result = await apiCommand(cfg, "press_key", { tabId, key: positional[0], ...groupParams });
       break;
     case "select":
       result = await apiCommand(cfg, "select_option", {
@@ -293,6 +336,7 @@ async function main() {
         value: positional[0],
         ref: flags.ref,
         selector: flags.selector,
+        ...groupParams,
       });
       break;
     case "scroll":
@@ -302,6 +346,7 @@ async function main() {
         amount: flags.amount !== undefined ? Number(flags.amount) : undefined,
         ref: flags.ref,
         selector: flags.selector,
+        ...groupParams,
       });
       break;
     case "fill-form":
@@ -310,6 +355,7 @@ async function main() {
         fields: JSON.parse(String(flags.json || "[]")),
         submitRef: flags["submit-ref"],
         submitSelector: flags["submit-selector"],
+        ...groupParams,
       });
       break;
     case "wait":
@@ -319,10 +365,11 @@ async function main() {
         text: flags.text,
         urlIncludes: flags["url-includes"],
         timeoutMs: flags.timeout ? Number(flags.timeout) : undefined,
+        ...groupParams,
       });
       break;
     case "pdf": {
-      const data = await apiCommand(cfg, "fetch_pdf", { tabId, url: flags.url }, 90000);
+      const data = await apiCommand(cfg, "fetch_pdf", { tabId, url: flags.url, ...groupParams }, 90000);
       if (data.blobId && !flags["no-out"]) {
         const out = typeof flags.out === "string" ? flags.out : data.filename || "document.pdf";
         const dl = await downloadBlob(cfg, data.blobId, out);
@@ -333,7 +380,10 @@ async function main() {
       break;
     }
     case "eval":
-      result = await apiCommand(cfg, "eval_js", { tabId, code: positional[0] });
+      result = await apiCommand(cfg, "eval_js", { tabId, code: positional[0], ...groupParams });
+      break;
+    case "clear-overlay":
+      result = await apiCommand(cfg, "clear_overlay", { tabId });
       break;
     case "detach":
       result = await apiCommand(cfg, "detach_debugger", { tabId });

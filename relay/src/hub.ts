@@ -213,6 +213,24 @@ export class BridgeHub extends DurableObject<Env> {
             if (typeof live.extensionVersion === "string") {
               base.extensionVersion = live.extensionVersion;
             }
+            if (typeof live.autoGroupTabs === "boolean") base.autoGroupTabs = live.autoGroupTabs;
+            if (typeof live.defaultGroupTitle === "string") {
+              base.defaultGroupTitle = live.defaultGroupTitle;
+            }
+            if (typeof live.defaultGroupColor === "string") {
+              base.defaultGroupColor = live.defaultGroupColor;
+            }
+            if (typeof live.showAgentCursor === "boolean") {
+              base.showAgentCursor = live.showAgentCursor;
+            }
+            if (typeof live.cursorGlideMs === "number") {
+              base.cursorGlideMs = live.cursorGlideMs;
+            }
+            if (typeof live.hideOverlayInScreenshots === "boolean") {
+              base.hideOverlayInScreenshots = live.hideOverlayInScreenshots;
+            }
+            if (typeof live.followAgent === "boolean") base.followAgent = live.followAgent;
+            if (Array.isArray(live.agentGroups)) base.agentGroups = live.agentGroups;
           } else if (!liveRes.ok) {
             base.liveError = liveRes.error || "Extension status query failed";
           }

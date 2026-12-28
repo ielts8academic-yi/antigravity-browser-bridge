@@ -274,8 +274,16 @@ export function pageResolveTarget(params = {}) {
     found: true,
     x: Math.round(rect.left + rect.width / 2),
     y: Math.round(rect.top + rect.height / 2),
+    left: Math.round(rect.left),
+    top: Math.round(rect.top),
     width: Math.round(rect.width),
     height: Math.round(rect.height),
+    rect: {
+      left: Math.round(rect.left),
+      top: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    },
     tag: el.tagName.toLowerCase(),
     type: el.getAttribute("type") || undefined,
     text: (el.innerText || el.value || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 100),
@@ -328,6 +336,8 @@ export function pageSelectOption(params = {}) {
     };
   }
 
+  el.scrollIntoView({ behavior: "instant", block: "center" });
+  const rect = el.getBoundingClientRect();
   const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set;
   if (nativeSetter) nativeSetter.call(el, opt.value);
   else el.value = opt.value;
@@ -335,7 +345,19 @@ export function pageSelectOption(params = {}) {
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
 
-  return { ok: true, selectedValue: opt.value, selectedText: opt.text.trim() };
+  return {
+    ok: true,
+    selectedValue: opt.value,
+    selectedText: opt.text.trim(),
+    x: Math.round(rect.left + rect.width / 2),
+    y: Math.round(rect.top + rect.height / 2),
+    rect: {
+      left: Math.round(rect.left),
+      top: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    },
+  };
 }
 
 export function pageFillForm(fields = []) {
@@ -370,6 +392,13 @@ export function pageFillForm(fields = []) {
     }
 
     el.scrollIntoView({ behavior: "instant", block: "center" });
+    const r = el.getBoundingClientRect();
+    const box = {
+      left: Math.round(r.left),
+      top: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
     const kind =
       field.type ||
       (el.tagName === "SELECT"
@@ -386,7 +415,7 @@ export function pageFillForm(fields = []) {
         el.click();
       }
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      results.push({ target: field.ref || field.selector, ok: true, checked: Boolean(el.checked) });
+      results.push({ target: field.ref || field.selector, ok: true, checked: Boolean(el.checked), rect: box });
     } else if (kind === "select") {
       const target = String(field.value);
       const lower = target.toLowerCase();
@@ -403,7 +432,7 @@ export function pageFillForm(fields = []) {
       else el.value = opt.value;
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      results.push({ target: field.ref || field.selector, ok: true, value: opt.value });
+      results.push({ target: field.ref || field.selector, ok: true, value: opt.value, rect: box });
     } else {
       const proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
@@ -417,7 +446,7 @@ export function pageFillForm(fields = []) {
       }
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      results.push({ target: field.ref || field.selector, ok: true });
+      results.push({ target: field.ref || field.selector, ok: true, rect: box });
     }
   }
   return results;
@@ -442,12 +471,20 @@ export function pageScroll(params = {}) {
     return visit(document);
   };
 
+  let targetRect = null;
   if (ref || selector) {
     let el = ref && window.__agRefs instanceof Map ? window.__agRefs.get(ref) : null;
     if (el && !el.isConnected) el = null;
     if (!el && selector) el = queryOneDeep(selector);
     if (el) {
       el.scrollIntoView({ behavior: "instant", block: "center" });
+      const r = el.getBoundingClientRect();
+      targetRect = {
+        left: Math.round(r.left),
+        top: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      };
     } else {
       return { ok: false, error: "Scroll target not found" };
     }
@@ -467,6 +504,7 @@ export function pageScroll(params = {}) {
     scrollY: window.scrollY,
     innerHeight: window.innerHeight,
     scrollHeight: document.documentElement.scrollHeight,
+    ...(targetRect ? { rect: targetRect } : {}),
   };
 }
 
