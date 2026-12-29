@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { loadPageHelpers } from "./helpers/load-page-helpers.mjs";
 import { pageResolveTarget, pageFillForm } from "../extension/page-tools.js";
 
 function makeEl({
@@ -74,6 +75,7 @@ test("P1-4: pageResolveTarget skips hidden --text match and rejects zero-sized s
       return [hiddenBtn, visibleBtn];
     },
   };
+  loadPageHelpers();
 
   try {
     const res = pageResolveTarget({ text: "Submit" });
@@ -111,6 +113,7 @@ test("P1-4: pageFillForm parses string booleans, fires change once on toggle and
     querySelector: (sel) => map.get(sel) || null,
     querySelectorAll: () => [],
   };
+  loadPageHelpers();
 
   try {
     const cbRes = pageFillForm([

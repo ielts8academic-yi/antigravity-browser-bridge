@@ -12,7 +12,7 @@ export function overlayShowAction(payload = {}) {
   let state = window[STATE_KEY];
   let host = document.getElementById(HOST_ID);
 
-  if (!host || !host.shadowRoot || !state || typeof window[DISPATCH_KEY] !== "function") {
+  if (!host || !state || state.host !== host || typeof window[DISPATCH_KEY] !== "function") {
     if (host) {
       try {
         host.remove();
@@ -29,8 +29,6 @@ export function overlayShowAction(payload = {}) {
     host.style.cssText = [
       "position:fixed",
       "inset:0",
-      "width:100vw",
-      "height:100vh",
       "z-index:2147483647",
       "pointer-events:none",
       "overflow:hidden",
@@ -41,7 +39,7 @@ export function overlayShowAction(payload = {}) {
       "background:transparent",
     ].join("!important;") + "!important;";
 
-    const shadow = host.attachShadow({ mode: "open" });
+    const shadow = host.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
     style.textContent = `
@@ -234,6 +232,16 @@ export function overlayShowAction(payload = {}) {
         clearTimeout(s.actionDelayTimer);
         s.actionDelayTimer = null;
       }
+      if (s.firstDrawRaf !== null && s.firstDrawRaf !== undefined) {
+        if (typeof cancelAnimationFrame === "function") {
+          try {
+            cancelAnimationFrame(s.firstDrawRaf);
+          } catch {
+            // ignore
+          }
+        }
+        s.firstDrawRaf = null;
+      }
       if (s.rippleTimers) {
         for (const id of s.rippleTimers) clearTimeout(id);
         s.rippleTimers.clear();
@@ -243,15 +251,22 @@ export function overlayShowAction(payload = {}) {
     const scheduleIdle = (s, ms) => {
       if (s.idleTimer) clearTimeout(s.idleTimer);
       if (s.fadeTimer) clearTimeout(s.fadeTimer);
+      s.idleTimer = null;
+      s.fadeTimer = null;
+      s.root.classList.remove("ag-fading");
       const effectiveIdle = Math.min(Math.max(Number(ms) || 8000, 1500), 60000);
       s.lastIdleMs = effectiveIdle;
+      s.idleExpiresAt = Date.now() + effectiveIdle;
+      s.pausedRemainingMs = null;
       s.idleTimer = setTimeout(() => {
+        s.idleTimer = null;
+        s.idleExpiresAt = 0;
         if (s.hiddenForScreenshot) {
-          s.idleTimer = null;
           return;
         }
         s.root.classList.add("ag-fading");
         s.fadeTimer = setTimeout(() => {
+          s.fadeTimer = null;
           clearEffectTimers(s);
           try {
             s.host.remove();
@@ -302,6 +317,7 @@ export function overlayShowAction(payload = {}) {
 
     state = {
       host,
+      shadow,
       root,
       focusBox,
       cursor,
@@ -311,10 +327,13 @@ export function overlayShowAction(payload = {}) {
       hasPositioned: false,
       hiddenForScreenshot: false,
       lastIdleMs: 8000,
+      idleExpiresAt: 0,
+      pausedRemainingMs: null,
       idleTimer: null,
       fadeTimer: null,
       clickTimer: null,
       actionDelayTimer: null,
+      firstDrawRaf: null,
       rippleTimers: new Set(),
       scheduleIdle: (ms) => scheduleIdle(state, ms),
     };
@@ -342,11 +361,24 @@ export function overlayShowAction(payload = {}) {
       // Restore visibility if previously hidden or fading
       if (s.idleTimer) clearTimeout(s.idleTimer);
       if (s.fadeTimer) clearTimeout(s.fadeTimer);
+      s.idleTimer = null;
+      s.fadeTimer = null;
       if (s.actionDelayTimer) {
         clearTimeout(s.actionDelayTimer);
         s.actionDelayTimer = null;
       }
+      if (s.firstDrawRaf !== null && s.firstDrawRaf !== undefined) {
+        if (typeof cancelAnimationFrame === "function") {
+          try {
+            cancelAnimationFrame(s.firstDrawRaf);
+          } catch {
+            // ignore
+          }
+        }
+        s.firstDrawRaf = null;
+      }
       s.hiddenForScreenshot = false;
+      s.pausedRemainingMs = null;
       s.host.style.removeProperty("display");
       s.host.style.removeProperty("visibility");
       s.root.classList.remove("ag-fading");
@@ -374,30 +406,46 @@ export function overlayShowAction(payload = {}) {
         s.focusBox.classList.remove("ag-visible");
       }
 
-      // Move cursor smoothly to (x, y)
+      // Move cursor smoothly to (x, y) without synchronous layout reflow on first draw
       const hasCoords =
         typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y);
       const clampedGlide = Math.min(Math.max(Number(glideMs) || 0, 0), 500);
+      const isHiddenTab = Boolean(document.hidden || document.visibilityState !== "visible");
 
       if (hasCoords) {
         if (!s.hasPositioned) {
-          const startX = Math.max(24, Math.min(window.innerWidth - 24, s.lastX));
-          const startY = Math.max(24, Math.min(window.innerHeight - 24, s.lastY));
-          s.cursor.style.transition = "none";
-          s.cursor.style.transform = `translate3d(${startX}px, ${startY}px, 0)`;
-          s.cursor.classList.add("ag-visible");
-          if (clampedGlide > 0) {
-            void s.cursor.getBoundingClientRect();
-          }
           s.hasPositioned = true;
+          if (clampedGlide === 0 || isHiddenTab) {
+            s.cursor.style.transition = "none";
+            s.cursor.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+            s.cursor.classList.add("ag-visible");
+          } else {
+            const startX = Math.max(24, Math.min(window.innerWidth - 24, s.lastX));
+            const startY = Math.max(24, Math.min(window.innerHeight - 24, s.lastY));
+            s.cursor.style.transition = "none";
+            s.cursor.style.transform = `translate3d(${startX}px, ${startY}px, 0)`;
+            s.cursor.classList.add("ag-visible");
+            const applyDest = () => {
+              s.firstDrawRaf = null;
+              if (!s.host || !s.host.isConnected) return;
+              s.cursor.style.transition = `transform ${clampedGlide}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease`;
+              s.cursor.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+              s.cursor.classList.add("ag-visible");
+            };
+            if (typeof requestAnimationFrame === "function") {
+              s.firstDrawRaf = requestAnimationFrame(applyDest);
+            } else {
+              applyDest();
+            }
+          }
+        } else {
+          s.cursor.style.transition =
+            clampedGlide > 0 && !isHiddenTab
+              ? `transform ${clampedGlide}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease`
+              : "opacity 140ms ease";
+          s.cursor.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+          s.cursor.classList.add("ag-visible");
         }
-
-        s.cursor.style.transition =
-          clampedGlide > 0
-            ? `transform ${clampedGlide}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease`
-            : "opacity 140ms ease";
-        s.cursor.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
-        s.cursor.classList.add("ag-visible");
         s.lastX = x;
         s.lastY = y;
       }
@@ -442,7 +490,24 @@ export async function overlaySetHidden(hidden = true) {
 
   const state = window[STATE_KEY];
   if (hidden) {
-    if (state) state.hiddenForScreenshot = true;
+    if (state) {
+      state.hiddenForScreenshot = true;
+      if (state.idleExpiresAt > 0) {
+        state.pausedRemainingMs = Math.max(1500, state.idleExpiresAt - Date.now());
+        state.idleExpiresAt = 0;
+      } else if (!state.pausedRemainingMs) {
+        state.pausedRemainingMs = state.lastIdleMs || 4000;
+      }
+      if (state.idleTimer) {
+        clearTimeout(state.idleTimer);
+        state.idleTimer = null;
+      }
+      if (state.fadeTimer) {
+        clearTimeout(state.fadeTimer);
+        state.fadeTimer = null;
+      }
+      state.root?.classList?.remove("ag-fading");
+    }
     host.style.setProperty("display", "none", "important");
     host.style.setProperty("visibility", "hidden", "important");
 
@@ -480,8 +545,8 @@ export async function overlaySetHidden(hidden = true) {
   host.style.removeProperty("visibility");
   if (state) {
     state.hiddenForScreenshot = false;
-    if (!state.idleTimer && typeof state.scheduleIdle === "function") {
-      state.scheduleIdle(state.lastIdleMs || 8000);
+    if (typeof state.scheduleIdle === "function") {
+      state.scheduleIdle(state.pausedRemainingMs || state.lastIdleMs || 4000);
     }
   }
   return { ok: true, existed: true, hidden: false };
@@ -497,6 +562,16 @@ export function overlayClear() {
     if (state.fadeTimer) clearTimeout(state.fadeTimer);
     if (state.clickTimer) clearTimeout(state.clickTimer);
     if (state.actionDelayTimer) clearTimeout(state.actionDelayTimer);
+    if (state.firstDrawRaf !== null && state.firstDrawRaf !== undefined) {
+      if (typeof cancelAnimationFrame === "function") {
+        try {
+          cancelAnimationFrame(state.firstDrawRaf);
+        } catch {
+          // ignore
+        }
+      }
+      state.firstDrawRaf = null;
+    }
     if (state.rippleTimers) {
       for (const id of state.rippleTimers) clearTimeout(id);
       if (typeof state.rippleTimers.clear === "function") state.rippleTimers.clear();

@@ -64,9 +64,12 @@ test("P0-4: overlayClear cancels pending double-click ripple timers", async () =
     isConnected: true,
     shadowRoot: null,
     setAttribute() {},
-    attachShadow() {
-      this.shadowRoot = makeNode("#shadow");
-      return this.shadowRoot;
+    attachShadow(opts) {
+      const sh = makeNode("#shadow");
+      if (!opts || opts.mode !== "closed") {
+        this.shadowRoot = sh;
+      }
+      return sh;
     },
     appendChild(child) {
       this.children.push(child);

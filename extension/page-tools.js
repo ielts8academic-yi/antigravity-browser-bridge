@@ -2,52 +2,22 @@
 // Each exported function must remain standalone (no references to outer module scope).
 
 export function pageSnapshot(options = {}) {
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
-  const includeText = options.includeText !== false && options.maxTextChars !== 0;
-  const maxTextChars = Math.min(Math.max(Number(options.maxTextChars) || 20000, 500), 80000);
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
+
+  const rawMaxText = options.maxTextChars;
+  const skipText = rawMaxText === 0 || options.includeText === false;
+  const maxTextChars = skipText
+    ? 0
+    : Math.min(Math.max(Number(rawMaxText ?? 20000) || 20000, 500), 80000);
   const includeLinks = options.includeLinks !== false;
   const includeInteractive = options.includeInteractive !== false;
 
-  // 1. Discover document + open shadow roots ONCE (skipping extension overlay host)
-  const roots = [document];
-  const seenRoots = new Set(roots);
-  const collectShadowRoots = (root) => {
-    if (!root || !root.querySelectorAll) return;
-    const all = root.querySelectorAll("*");
-    for (let i = 0; i < all.length; i++) {
-      const node = all[i];
-      if (node.id === OVERLAY_HOST_ID) continue;
-      if (node.shadowRoot && !seenRoots.has(node.shadowRoot)) {
-        seenRoots.add(node.shadowRoot);
-        roots.push(node.shadowRoot);
-        collectShadowRoots(node.shadowRoot);
-      }
-    }
-  };
-  collectShadowRoots(document);
-
-  // Returns DOMRect if visible, null if hidden (single rect call; avoids getComputedStyle when checkVisibility exists)
-  const getVisibleRect = (el) => {
-    if (!el || el.hidden) return null;
-    if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return null;
-    const hasElCheckVisibility = typeof el.checkVisibility === "function";
-    if (hasElCheckVisibility) {
-      try {
-        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
-      } catch {
-        // fall through to getBoundingClientRect / getComputedStyle
-      }
-    }
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) return null;
-    if (!hasElCheckVisibility) {
-      const style = window.getComputedStyle(el);
-      if (style.visibility === "hidden" || style.display === "none" || parseFloat(style.opacity) === 0) {
-        return null;
-      }
-    }
-    return rect;
-  };
+  // 1. Discover document + open shadow roots + same-origin iframes ONCE
+  const { roots, crossOriginFrames } = H.discoverDom(document, {
+    includeIframes: true,
+    maxDepth: 4,
+  });
 
   const cleanText = (str, maxLen) =>
     String(str || "").replace(/\s+/g, " ").trim().slice(0, maxLen);
@@ -59,7 +29,7 @@ export function pageSnapshot(options = {}) {
     const id = el.getAttribute("id");
     if (id) {
       try {
-        const root = el.getRootNode ? el.getRootNode() : document;
+        const root = el.getRootNode ? el.getRootNode() : el.ownerDocument || document;
         const lbl = root.querySelector?.(`label[for="${CSS.escape(id)}"]`);
         if (lbl && lbl.textContent) {
           const t = cleanText(lbl.textContent, 120);
@@ -89,26 +59,24 @@ export function pageSnapshot(options = {}) {
     const seen = new Set();
     let scanned = 0;
     for (let r = 0; r < roots.length; r++) {
-      let list;
-      try {
-        list = roots[r].querySelectorAll(selector);
-      } catch {
-        continue;
-      }
+      const entry = roots[r];
+      const q = H.safeQueryAll(entry.root, selector);
+      if (!q.ok) continue;
+      const list = q.list;
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
         if (seen.has(el)) continue;
         seen.add(el);
         scanned++;
-        if (callback(el) === false || scanned >= maxScanned) return;
+        if (callback(el, entry) === false || scanned >= maxScanned) return;
       }
     }
   };
 
   // Headings: filter visible BEFORE slicing, stop at 40
   const headings = [];
-  forEachMatch("h1, h2, h3", 600, (h) => {
-    if (!getVisibleRect(h)) return;
+  forEachMatch("h1, h2, h3", 600, (h, entry) => {
+    if (!H.getVisibleRect(h, entry.offsetX, entry.offsetY)) return;
     const text = cleanText(h.textContent, 160);
     if (text) {
       headings.push({ level: h.tagName.toLowerCase(), text });
@@ -116,11 +84,21 @@ export function pageSnapshot(options = {}) {
     }
   });
 
-  // Main page text (single innerText read, skipped when includeText=false or maxTextChars=0)
+  // Main page text (single innerText read, skipped completely when includeText=false or maxTextChars=0)
   let text = "";
   let textTruncated = false;
-  if (includeText) {
-    const rawText = (document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+  if (!skipText) {
+    let rawText = (document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+    if (rawText.length < maxTextChars) {
+      for (let r = 1; r < roots.length && rawText.length < maxTextChars; r++) {
+        const entry = roots[r];
+        if (!entry.inFrame || !entry.root.body) continue;
+        const frameText = (entry.root.body.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+        if (frameText) {
+          rawText = rawText ? `${rawText}\n\n${frameText}` : frameText;
+        }
+      }
+    }
     textTruncated = rawText.length > maxTextChars;
     text = textTruncated ? rawText.slice(0, maxTextChars) : rawText;
   }
@@ -129,11 +107,11 @@ export function pageSnapshot(options = {}) {
   const links = [];
   if (includeLinks) {
     const seenHrefs = new Set();
-    forEachMatch("a[href]", 1500, (a) => {
+    forEachMatch("a[href]", 1500, (a, entry) => {
       const href = a.href;
       if (!href || (!href.startsWith("http://") && !href.startsWith("https://"))) return;
       if (seenHrefs.has(href)) return;
-      if (!getVisibleRect(a)) return;
+      if (!H.getVisibleRect(a, entry.offsetX, entry.offsetY)) return;
       seenHrefs.add(href);
       links.push({
         text: cleanText(a.textContent || a.getAttribute("aria-label") || "", 100),
@@ -167,51 +145,56 @@ export function pageSnapshot(options = {}) {
     const vh = window.innerHeight;
     let counter = 1;
 
-    forEachMatch(selector, 2500, (el) => {
+    forEachMatch(selector, 2500, (el, entry) => {
       if (el.disabled) return;
-      const rect = getVisibleRect(el);
+      const rect = H.getVisibleRect(el, entry.offsetX, entry.offsetY);
       if (!rect) return;
 
       const ref = `e${counter++}`;
       window.__agRefs.set(ref, useWeakRef ? new WeakRef(el) : el);
 
-      const entry = {
+      const item = {
         ref,
         tag: el.tagName.toLowerCase(),
         role: el.getAttribute("role") || undefined,
         type: el.getAttribute("type") || undefined,
         label: getLabel(el),
         inViewport: rect.bottom >= 0 && rect.right >= 0 && rect.top <= vh && rect.left <= vw,
+        ...(entry.inFrame ? { inFrame: true } : {}),
       };
       if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
         if (el.type === "password") {
-          entry.value = "[redacted]";
+          item.value = "[redacted]";
         } else if (el.type === "checkbox" || el.type === "radio") {
-          entry.checked = Boolean(el.checked);
+          item.checked = Boolean(el.checked);
         } else {
-          entry.value = String(el.value || "").slice(0, 80);
+          item.value = String(el.value || "").slice(0, 80);
         }
       }
       if (el.tagName === "A" && el.href) {
-        entry.href = el.href.slice(0, 200);
+        item.href = el.href.slice(0, 200);
       }
-      interactive.push(entry);
+      interactive.push(item);
       if (interactive.length >= 150) return false;
     });
   }
 
-  // Detect embedded PDFs (reuses cached roots — zero extra DOM scan!)
+  // Detect embedded PDFs including data:application/pdf URIs (reuses cached roots — zero extra DOM scan!)
   const pdfEmbeds = [];
   forEachMatch(
-    "embed[type*='pdf'], object[type*='pdf'], iframe[src*='.pdf'], embed[src*='.pdf']",
+    "embed[type*='pdf'], object[type*='pdf'], iframe[src*='.pdf'], embed[src*='.pdf'], embed[src^='data:application/pdf'], iframe[src^='data:application/pdf'], object[data^='data:application/pdf']",
     50,
     (el) => {
       const src = el.getAttribute("src") || el.getAttribute("data") || "";
       if (src) {
-        try {
-          pdfEmbeds.push(new URL(src, window.location.href).href);
-        } catch {
+        if (/^data:/i.test(src)) {
           pdfEmbeds.push(src);
+        } else {
+          try {
+            pdfEmbeds.push(new URL(src, window.location.href).href);
+          } catch {
+            pdfEmbeds.push(src);
+          }
         }
       }
     }
@@ -232,108 +215,48 @@ export function pageSnapshot(options = {}) {
     links,
     interactive,
     pdfEmbeds: Array.from(new Set(pdfEmbeds)),
+    ...(crossOriginFrames.length > 0 ? { crossOriginFrames } : {}),
   };
 }
 
 export function pageResolveTarget(params = {}) {
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
+
   const { ref, selector, text, ensureFocus = false } = params;
 
-  const queryOneDeep = (sel) => {
-    try {
-      const direct = document.querySelector(sel);
-      if (direct) return direct;
-    } catch {
-      return null;
-    }
-    const visit = (root) => {
-      const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
-      for (const node of all) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) {
-          try {
-            const hit = node.shadowRoot.querySelector(sel);
-            if (hit) return hit;
-          } catch {
-            return null;
-          }
-          const nested = visit(node.shadowRoot);
-          if (nested) return nested;
-        }
-      }
-      return null;
-    };
-    return visit(document);
-  };
-
-  const queryAllDeep = (sel) => {
-    const out = [];
-    const visit = (root) => {
-      try {
-        for (const el of root.querySelectorAll(sel)) out.push(el);
-      } catch {
-        // ignore
-      }
-      for (const node of root.querySelectorAll("*")) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) visit(node.shadowRoot);
-      }
-    };
-    visit(document);
-    return out;
-  };
-
-  const isVisible = (node) => {
-    if (!node || node.hidden) return false;
-    if (node.style && (node.style.display === "none" || node.style.visibility === "hidden")) return false;
-    if (typeof node.checkVisibility === "function") {
-      try {
-        if (!node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
-      } catch {
-        // fallback below
-      }
-    }
-    const r = node.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return false;
-    if (typeof node.checkVisibility !== "function" && typeof window.getComputedStyle === "function") {
-      const style = window.getComputedStyle(node);
-      if (style && (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0)) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  const unwrapRef = (r) => {
-    if (!r || !(window.__agRefs instanceof Map)) return null;
-    const raw = window.__agRefs.get(r);
-    const resolved = raw && typeof raw.deref === "function" ? raw.deref() : raw;
-    return resolved && resolved.isConnected ? resolved : null;
-  };
-
-  let el = unwrapRef(ref);
+  let el = H.unwrapRef(ref);
   if (!el && selector) {
-    el = queryOneDeep(selector);
+    const q = H.queryOneDeep(selector);
+    if (q.error) {
+      return { found: false, error: q.error };
+    }
+    el = q.el;
   }
   if (!el && text) {
     const needle = String(text).replace(/\s+/g, " ").trim().toLowerCase();
-    const candidates = queryAllDeep(
-      "button, a, [role='button'], [role='link'], input[type='submit'], input[type='button'], label"
-    );
+    const roots = H.collectRoots(document, { includeIframes: true, maxDepth: 4 });
+    const candidateSel =
+      "button, a, [role='button'], [role='link'], input[type='submit'], input[type='button'], label";
     let partialMatch = null;
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i];
-      if (!isVisible(c)) continue;
-      const lbl = String(c.textContent || c.value || c.getAttribute("aria-label") || "")
-        .replace(/\s+/g, " ")
-        .trim()
-        .toLowerCase();
-      if (lbl === needle) {
-        el = c;
-        break;
-      }
-      if (!partialMatch && lbl.includes(needle)) {
-        partialMatch = c;
+    for (let r = 0; r < roots.length && !el; r++) {
+      const entry = roots[r];
+      const q = H.safeQueryAll(entry.root, candidateSel);
+      if (!q.ok) continue;
+      for (let i = 0; i < q.list.length; i++) {
+        const c = q.list[i];
+        if (!H.getVisibleRect(c, entry.offsetX, entry.offsetY)) continue;
+        const lbl = String(c.textContent || c.value || c.getAttribute("aria-label") || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
+        if (lbl === needle) {
+          el = c;
+          break;
+        }
+        if (!partialMatch && lbl.includes(needle)) {
+          partialMatch = c;
+        }
       }
     }
     if (!el) el = partialMatch;
@@ -348,8 +271,8 @@ export function pageResolveTarget(params = {}) {
     };
   }
 
-  el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
-  const rect = el.getBoundingClientRect();
+  H.scrollElementAndFramesIntoView(el);
+  const rect = H.computeTopLevelRect(el);
   if (rect.width < 1 || rect.height < 1) {
     return {
       found: false,
@@ -385,41 +308,17 @@ export function pageResolveTarget(params = {}) {
 }
 
 export function pageSelectOption(params = {}) {
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
-  const { ref, selector, value } = params;
-  const queryOneDeep = (sel) => {
-    try {
-      const direct = document.querySelector(sel);
-      if (direct) return direct;
-    } catch {
-      return null;
-    }
-    const visit = (root) => {
-      for (const node of root.querySelectorAll("*")) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) {
-          try {
-            const hit = node.shadowRoot.querySelector(sel);
-            if (hit) return hit;
-          } catch {
-            return null;
-          }
-          const nested = visit(node.shadowRoot);
-          if (nested) return nested;
-        }
-      }
-      return null;
-    };
-    return visit(document);
-  };
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
 
-  let el = null;
-  if (ref && window.__agRefs instanceof Map) {
-    const raw = window.__agRefs.get(ref);
-    el = raw && typeof raw.deref === "function" ? raw.deref() : raw;
-    if (el && !el.isConnected) el = null;
+  const { ref, selector, value } = params;
+
+  let el = H.unwrapRef(ref);
+  if (!el && selector) {
+    const q = H.queryOneDeep(selector);
+    if (q.error) return { ok: false, error: q.error };
+    el = q.el;
   }
-  if (!el && selector) el = queryOneDeep(selector);
   if (!el || el.tagName !== "SELECT") {
     return { ok: false, error: "Target is not a <select> element or was not found." };
   }
@@ -441,14 +340,19 @@ export function pageSelectOption(params = {}) {
     };
   }
 
-  el.scrollIntoView({ behavior: "instant", block: "center" });
-  const rect = el.getBoundingClientRect();
-  const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set;
-  if (nativeSetter) nativeSetter.call(el, opt.value);
+  H.scrollElementAndFramesIntoView(el);
+  const rect = H.computeTopLevelRect(el);
+  const elWin = el.ownerDocument?.defaultView || window;
+  const selectProto = elWin?.HTMLSelectElement?.prototype || window?.HTMLSelectElement?.prototype;
+  const nativeSetter = selectProto
+    ? Object.getOwnPropertyDescriptor(selectProto, "value")?.set
+    : null;
+  if (typeof nativeSetter === "function") nativeSetter.call(el, opt.value);
   else el.value = opt.value;
 
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
+  const EventCtor = elWin?.Event || Event;
+  el.dispatchEvent(new EventCtor("input", { bubbles: true }));
+  el.dispatchEvent(new EventCtor("change", { bubbles: true }));
 
   return {
     ok: true,
@@ -466,32 +370,8 @@ export function pageSelectOption(params = {}) {
 }
 
 export function pageFillForm(fields = []) {
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
-  const queryOneDeep = (sel) => {
-    try {
-      const direct = document.querySelector(sel);
-      if (direct) return direct;
-    } catch {
-      return null;
-    }
-    const visit = (root) => {
-      for (const node of root.querySelectorAll("*")) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) {
-          try {
-            const hit = node.shadowRoot.querySelector(sel);
-            if (hit) return hit;
-          } catch {
-            return null;
-          }
-          const nested = visit(node.shadowRoot);
-          if (nested) return nested;
-        }
-      }
-      return null;
-    };
-    return visit(document);
-  };
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
 
   const parseBool = (val) => {
     if (typeof val === "boolean") return val;
@@ -508,17 +388,28 @@ export function pageFillForm(fields = []) {
   for (const field of fields) {
     const target = field.ref || field.selector || "(unknown)";
     try {
-      let el = null;
-      if (field.ref && window.__agRefs instanceof Map) {
-        const raw = window.__agRefs.get(field.ref);
-        el = raw && typeof raw.deref === "function" ? raw.deref() : raw || null;
-        if (el && !el.isConnected) el = null;
+      let el = H.unwrapRef(field.ref);
+      if (!el && field.selector) {
+        const q = H.queryOneDeep(field.selector);
+        if (q.error) {
+          results.push({ target, ok: false, error: q.error });
+          continue;
+        }
+        el = q.el;
       }
-      if (!el && field.selector) el = queryOneDeep(field.selector);
       if (!el) {
         results.push({ target, ok: false, error: "Not found" });
         continue;
       }
+
+      const elWin = el.ownerDocument?.defaultView || window;
+      const EventCtor = elWin?.Event || Event;
+      const InputEventCtor =
+        typeof elWin?.InputEvent === "function"
+          ? elWin.InputEvent
+          : typeof InputEvent === "function"
+            ? InputEvent
+            : null;
 
       const kind =
         field.type ||
@@ -550,7 +441,7 @@ export function pageFillForm(fields = []) {
           el.click(); // natively dispatches input + change once
           if (Boolean(el.checked) !== desired && !el.disabled) {
             el.checked = desired;
-            el.dispatchEvent(new Event("change", { bubbles: true }));
+            el.dispatchEvent(new EventCtor("change", { bubbles: true }));
           }
         }
         results.push({ target, ok: true, checked: Boolean(el.checked), changed });
@@ -576,13 +467,15 @@ export function pageFillForm(fields = []) {
           results.push({ target, ok: false, error: `Option "${valStr}" not found` });
           continue;
         }
-        const setter = window?.HTMLSelectElement?.prototype
-          ? Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set
+        const selectProto =
+          elWin?.HTMLSelectElement?.prototype || window?.HTMLSelectElement?.prototype;
+        const setter = selectProto
+          ? Object.getOwnPropertyDescriptor(selectProto, "value")?.set
           : null;
         if (typeof setter === "function") setter.call(el, opt.value);
         else el.value = opt.value;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.dispatchEvent(new EventCtor("input", { bubbles: true }));
+        el.dispatchEvent(new EventCtor("change", { bubbles: true }));
         results.push({ target, ok: true, value: opt.value });
         lastFilledEl = el;
         lastResultIndex = results.length - 1;
@@ -593,26 +486,29 @@ export function pageFillForm(fields = []) {
           el.textContent = strVal;
           let ev;
           try {
-            ev =
-              typeof InputEvent === "function"
-                ? new InputEvent("input", { bubbles: true, inputType: "insertText", data: strVal })
-                : new Event("input", { bubbles: true });
+            ev = InputEventCtor
+              ? new InputEventCtor("input", {
+                  bubbles: true,
+                  inputType: "insertText",
+                  data: strVal,
+                })
+              : new EventCtor("input", { bubbles: true });
           } catch {
-            ev = new Event("input", { bubbles: true });
+            ev = new EventCtor("input", { bubbles: true });
           }
           el.dispatchEvent(ev);
-          el.dispatchEvent(new Event("change", { bubbles: true }));
+          el.dispatchEvent(new EventCtor("change", { bubbles: true }));
         } else if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
           const proto =
             el.tagName === "TEXTAREA"
-              ? window?.HTMLTextAreaElement?.prototype
-              : window?.HTMLInputElement?.prototype;
+              ? elWin?.HTMLTextAreaElement?.prototype || window?.HTMLTextAreaElement?.prototype
+              : elWin?.HTMLInputElement?.prototype || window?.HTMLInputElement?.prototype;
           const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
           el.focus?.();
           if (typeof setter === "function") setter.call(el, strVal);
           else el.value = strVal;
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
+          el.dispatchEvent(new EventCtor("input", { bubbles: true }));
+          el.dispatchEvent(new EventCtor("change", { bubbles: true }));
         } else {
           results.push({
             target,
@@ -632,8 +528,8 @@ export function pageFillForm(fields = []) {
 
   // Single layout read at the end for the overlay focus highlight box
   if (lastFilledEl && lastResultIndex >= 0) {
-    lastFilledEl.scrollIntoView?.({ behavior: "instant", block: "center" });
-    const r = lastFilledEl.getBoundingClientRect();
+    H.scrollElementAndFramesIntoView(lastFilledEl);
+    const r = H.computeTopLevelRect(lastFilledEl);
     results[lastResultIndex].rect = {
       left: Math.round(r.left),
       top: Math.round(r.top),
@@ -645,46 +541,22 @@ export function pageFillForm(fields = []) {
 }
 
 export function pageScroll(params = {}) {
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
+
   const { direction, amount = 600, ref, selector } = params;
-  const queryOneDeep = (sel) => {
-    try {
-      const direct = document.querySelector(sel);
-      if (direct) return direct;
-    } catch {
-      return null;
-    }
-    const visit = (root) => {
-      for (const node of root.querySelectorAll("*")) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) {
-          try {
-            const hit = node.shadowRoot.querySelector(sel);
-            if (hit) return hit;
-          } catch {
-            return null;
-          }
-          const nested = visit(node.shadowRoot);
-          if (nested) return nested;
-        }
-      }
-      return null;
-    };
-    return visit(document);
-  };
 
   let targetRect = null;
   if (ref || selector) {
-    let el = null;
-    if (ref && window.__agRefs instanceof Map) {
-      const raw = window.__agRefs.get(ref);
-      el = raw && typeof raw.deref === "function" ? raw.deref() : raw;
-      if (el && !el.isConnected) el = null;
+    let el = H.unwrapRef(ref);
+    if (!el && selector) {
+      const q = H.queryOneDeep(selector);
+      if (q.error) return { ok: false, error: q.error };
+      el = q.el;
     }
-    if (!el && selector) el = queryOneDeep(selector);
     if (el) {
-      el.scrollIntoView({ behavior: "instant", block: "center" });
-      const r = el.getBoundingClientRect();
+      H.scrollElementAndFramesIntoView(el);
+      const r = H.computeTopLevelRect(el);
       targetRect = {
         left: Math.round(r.left),
         top: Math.round(r.top),
@@ -715,92 +587,74 @@ export function pageScroll(params = {}) {
 }
 
 export function pageFindPdfEmbeds() {
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
-  const SEL = "embed[type*='pdf'], object[type*='pdf'], iframe[src*='.pdf'], embed[src*='.pdf']";
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
+
+  const SEL =
+    "embed[type*='pdf'], object[type*='pdf'], iframe[src*='.pdf'], embed[src*='.pdf'], embed[src^='data:application/pdf'], iframe[src^='data:application/pdf'], object[data^='data:application/pdf']";
   const found = new Set();
 
   const scanRoot = (root) => {
-    try {
-      for (const el of root.querySelectorAll(SEL)) {
-        const src = el.getAttribute("src") || el.getAttribute("data") || "";
-        if (!src) continue;
+    const q = H.safeQueryAll(root, SEL);
+    if (!q.ok) return;
+    for (const el of q.list) {
+      const src = el.getAttribute("src") || el.getAttribute("data") || "";
+      if (!src) continue;
+      if (/^data:/i.test(src)) {
+        found.add(src);
+      } else {
         try {
           found.add(new URL(src, window.location.href).href);
         } catch {
           found.add(src);
         }
       }
-    } catch {
-      // ignore
     }
   };
 
   scanRoot(document);
   if (found.size === 0) {
-    const visitShadows = (root) => {
-      for (const node of root.querySelectorAll("*")) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) {
-          scanRoot(node.shadowRoot);
-          if (found.size > 0) return;
-          visitShadows(node.shadowRoot);
-        }
-      }
-    };
-    visitShadows(document);
+    const roots = H.collectRoots(document, { includeIframes: true, maxDepth: 4 });
+    for (let i = 1; i < roots.length && found.size === 0; i++) {
+      scanRoot(roots[i].root);
+    }
   }
   return Array.from(found);
 }
 
 export async function pageWaitForCondition(params = {}) {
-  const { selector, text, urlIncludes, sliceMs = 3000 } = params;
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
 
-  const queryOneDeep = (sel) => {
-    try {
-      const direct = document.querySelector(sel);
-      if (direct) return direct;
-    } catch {
-      return null;
-    }
-    const visit = (root) => {
-      for (const node of root.querySelectorAll("*")) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) {
-          try {
-            const hit = node.shadowRoot.querySelector(sel);
-            if (hit) return hit;
-          } catch {
-            return null;
-          }
-          const nested = visit(node.shadowRoot);
-          if (nested) return nested;
-        }
-      }
-      return null;
-    };
-    return visit(document);
-  };
+  const { selector, text, urlIncludes, sliceMs = 3000 } = params;
 
   const checkNow = () => {
     const href = window.location.href;
-    if (urlIncludes && !href.includes(urlIncludes)) return false;
-    if (selector && !queryOneDeep(selector)) return false;
+    if (urlIncludes && !href.includes(urlIncludes)) return { matched: false };
+    if (selector) {
+      const q = H.queryOneDeep(selector);
+      if (q.error) return { matched: false, error: q.error };
+      if (!q.el) return { matched: false };
+    }
     if (text) {
       // Fast zero-layout pre-check: if textContent doesn't contain the substring
       // (after whitespace collapse if multi-word), skip expensive innerText completely.
       const rawContent = document.body?.textContent || "";
       if (!rawContent.includes(text)) {
         if (!rawContent.replace(/\s+/g, " ").includes(text.replace(/\s+/g, " "))) {
-          return false;
+          return { matched: false };
         }
       }
-      if (!(document.body?.innerText || "").includes(text)) return false;
+      if (!(document.body?.innerText || "").includes(text)) return { matched: false };
     }
-    return true;
+    return { matched: true };
   };
 
-  if (checkNow()) {
+  const initial = checkNow();
+  if (initial.error) {
+    return { matched: false, error: initial.error, url: window.location.href };
+  }
+  if (initial.matched) {
     return { matched: true, url: window.location.href, title: document.title };
   }
 
@@ -812,7 +666,7 @@ export async function pageWaitForCondition(params = {}) {
     let deadlineTimer = null;
     let observer = null;
 
-    const finish = (matched) => {
+    const finish = (matched, error = undefined) => {
       if (settled) return;
       settled = true;
       if (debounceTimer) clearTimeout(debounceTimer);
@@ -828,7 +682,7 @@ export async function pageWaitForCondition(params = {}) {
       resolve(
         matched
           ? { matched: true, url: window.location.href, title: document.title }
-          : { matched: false, url: window.location.href }
+          : { matched: false, url: window.location.href, ...(error ? { error } : {}) }
       );
     };
 
@@ -836,7 +690,9 @@ export async function pageWaitForCondition(params = {}) {
       if (settled || debounceTimer) return;
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
-        if (checkNow()) finish(true);
+        const r = checkNow();
+        if (r.error) finish(false, r.error);
+        else if (r.matched) finish(true);
       }, 150);
     };
 
@@ -854,9 +710,11 @@ export async function pageWaitForCondition(params = {}) {
       // fallback to interval below
     }
 
-    // Low-frequency fallback for SPA history.pushState or Shadow DOM mutations
+    // Low-frequency fallback for SPA history.pushState, Shadow DOM, or iframe mutations
     pollTimer = setInterval(() => {
-      if (checkNow()) finish(true);
+      const r = checkNow();
+      if (r.error) finish(false, r.error);
+      else if (r.matched) finish(true);
     }, 1000);
 
     deadlineTimer = setTimeout(() => finish(false), maxWait);
@@ -864,39 +722,22 @@ export async function pageWaitForCondition(params = {}) {
 }
 
 export function pageCheckWait(params = {}) {
-  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+  const H = window.__agPageHelpers;
+  if (!H) return { __agNeedsHelpers: true };
+
   const { selector, text, urlIncludes } = params;
-  const queryOneDeep = (sel) => {
-    try {
-      const direct = document.querySelector(sel);
-      if (direct) return direct;
-    } catch {
-      return null;
-    }
-    const visit = (root) => {
-      for (const node of root.querySelectorAll("*")) {
-        if (node.id === OVERLAY_HOST_ID) continue;
-        if (node.shadowRoot) {
-          try {
-            const hit = node.shadowRoot.querySelector(sel);
-            if (hit) return hit;
-          } catch {
-            return null;
-          }
-          const nested = visit(node.shadowRoot);
-          if (nested) return nested;
-        }
-      }
-      return null;
-    };
-    return visit(document);
-  };
 
   if (urlIncludes && !window.location.href.includes(urlIncludes)) {
     return { matched: false, url: window.location.href };
   }
-  if (selector && !queryOneDeep(selector)) {
-    return { matched: false, url: window.location.href };
+  if (selector) {
+    const q = H.queryOneDeep(selector);
+    if (q.error) {
+      return { matched: false, error: q.error, url: window.location.href };
+    }
+    if (!q.el) {
+      return { matched: false, url: window.location.href };
+    }
   }
   if (text) {
     const rawContent = document.body?.textContent || "";

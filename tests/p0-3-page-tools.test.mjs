@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { loadPageHelpers } from "./helpers/load-page-helpers.mjs";
 import {
   pageSnapshot,
   pageResolveTarget,
@@ -147,6 +148,7 @@ test("P0-3: pageSnapshot runs querySelectorAll('*') once, skips overlay host, fi
   // Keep method bound to root for starCalls counter
   globalThis.document.querySelectorAll = (sel) => root.querySelectorAll(sel);
   globalThis.document.querySelector = (sel) => root.querySelector(sel);
+  loadPageHelpers();
 
   try {
     const snap = pageSnapshot();
@@ -190,6 +192,7 @@ test("P0-3: pageFindPdfEmbeds finds PDF embed without reading body.innerText", (
     },
     querySelectorAll: (s) => root.querySelectorAll(s),
   };
+  loadPageHelpers();
   try {
     const embeds = pageFindPdfEmbeds();
     assert.deepEqual(embeds, ["https://example.com/docs/report.pdf"]);
@@ -223,6 +226,7 @@ test("P0-3: pageWaitForCondition skips innerText on text miss and disconnects Mu
     querySelector: () => null,
     querySelectorAll: () => [],
   };
+  loadPageHelpers();
   globalThis.MutationObserver = class {
     observe() {
       observed = true;

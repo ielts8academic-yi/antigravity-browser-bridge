@@ -153,14 +153,15 @@ export async function detachTab(tabId) {
 export async function detachAll() {
   await ensureSessionLoaded();
   const ids = new Set(attachedTabs);
+  const myExtId = typeof chrome !== "undefined" ? chrome.runtime?.id : undefined;
 
-  // Also check debugger targets in case session storage missed an attached tab
+  // Recover any orphaned tabs attached by THIS extension (never touch user DevTools or other extensions)
   try {
     const targets = await chrome.debugger.getTargets();
     for (const t of targets || []) {
-      if (t.attached && typeof t.tabId === "number") {
-        ids.add(t.tabId);
-      }
+      if (!t.attached || typeof t.tabId !== "number") continue;
+      if (myExtId && t.extensionId !== myExtId) continue;
+      ids.add(t.tabId);
     }
   } catch {
     // ignore
@@ -215,8 +216,11 @@ export async function sendCommand(tabId, method, params = {}) {
   }
 }
 
+const MOUSE_BUTTON_BITS = { left: 1, right: 2, middle: 4 };
+
 export async function clickAt(tabId, x, y, button = "left", clickCount = 1) {
-  const btn = ["left", "right", "middle"].includes(button) ? button : "left";
+  const btn = Object.prototype.hasOwnProperty.call(MOUSE_BUTTON_BITS, button) ? button : "left";
+  const mask = MOUSE_BUTTON_BITS[btn];
   const count = Math.min(Math.max(Number(clickCount) || 1, 1), 3);
 
   await sendCommand(tabId, "Input.dispatchMouseEvent", {
@@ -224,6 +228,7 @@ export async function clickAt(tabId, x, y, button = "left", clickCount = 1) {
     x,
     y,
     button: "none",
+    buttons: 0,
   });
 
   for (let i = 1; i <= count; i++) {
@@ -232,6 +237,7 @@ export async function clickAt(tabId, x, y, button = "left", clickCount = 1) {
       x,
       y,
       button: btn,
+      buttons: mask,
       clickCount: i,
     });
     await sendCommand(tabId, "Input.dispatchMouseEvent", {
@@ -239,6 +245,7 @@ export async function clickAt(tabId, x, y, button = "left", clickCount = 1) {
       x,
       y,
       button: btn,
+      buttons: 0,
       clickCount: i,
     });
   }

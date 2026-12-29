@@ -93,6 +93,8 @@ const TAB_LOCKED_ACTIONS = new Set([
   "fetch_pdf",
 ]);
 
+const DATA_PDF_RE = /^data:application\/pdf(?:;[^,]*)?;base64,/i;
+
 const utf8Encoder = new TextEncoder();
 const tabQueues = new Map(); // lockKey -> Promise
 const activeCommands = new Map(); // cmdId -> AbortController
@@ -113,6 +115,7 @@ let authSentAt = 0;
 let lastPingSentAt = 0;
 let reconnectAttempt = 0;
 let intentionalClose = false;
+let hadSocketError = false;
 let lastPongAt = 0;
 let cachedBrowserName = null;
 let logPersistTimer = null;
@@ -174,10 +177,14 @@ function updateBadge() {
     disconnected: { text: "", color: "#6e7681" },
   };
   const cfg = map[status] || map.disconnected;
-  chrome.action.setBadgeText({ text: settings.paused && status === "connected" ? "||" : cfg.text });
-  chrome.action.setBadgeBackgroundColor({
-    color: settings.paused && status === "connected" ? "#d29922" : cfg.color,
-  });
+  Promise.resolve(
+    chrome.action.setBadgeText({ text: settings.paused && status === "connected" ? "||" : cfg.text })
+  ).catch(() => {});
+  Promise.resolve(
+    chrome.action.setBadgeBackgroundColor({
+      color: settings.paused && status === "connected" ? "#d29922" : cfg.color,
+    })
+  ).catch(() => {});
 }
 
 function broadcastState() {
@@ -440,7 +447,13 @@ function abortAllActiveCommands(reason = "WebSocket disconnected") {
 
 async function resolveLockKey(action, params) {
   if (!TAB_LOCKED_ACTIONS.has(action)) return null;
-  if (action === "fetch_pdf" && params.url && !String(params.url).startsWith("blob:") && typeof params.tabId !== "number") {
+  if (
+    action === "fetch_pdf" &&
+    params.url &&
+    !String(params.url).startsWith("blob:") &&
+    !DATA_PDF_RE.test(String(params.url)) &&
+    typeof params.tabId !== "number"
+  ) {
     return null; // Standalone URL fetch doesn't touch any tab (P1-5)
   }
   if (typeof params.tabId === "number") return `tab:${params.tabId}`;
@@ -450,6 +463,7 @@ async function resolveLockKey(action, params) {
 
 function disconnect(reason = "") {
   intentionalClose = true;
+  hadSocketError = false;
   wsAuthenticated = false;
   connectingAt = 0;
   authSentAt = 0;
@@ -535,6 +549,7 @@ async function connect({ force = false } = {}) {
   }
 
   intentionalClose = false;
+  hadSocketError = false;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -626,6 +641,7 @@ async function connect({ force = false } = {}) {
           authTimer = null;
         }
         wsAuthenticated = true;
+        hadSocketError = false;
         reconnectAttempt = 0;
         chrome.alarms.clear("ag-reconnect").catch(() => {});
         setStatus("connected");
@@ -694,8 +710,11 @@ async function connect({ force = false } = {}) {
 
     socket.addEventListener("close", (event) => {
       if (ws !== socket) return;
+      const wasAuthenticated = wsAuthenticated;
+      const sawError = hadSocketError;
       ws = null;
       wsAuthenticated = false;
+      hadSocketError = false;
       connectingAt = 0;
       authSentAt = 0;
       lastPingSentAt = 0;
@@ -709,7 +728,11 @@ async function connect({ force = false } = {}) {
         return;
       }
       if (!intentionalClose && settings.enabled) {
-        setStatus("disconnected", event.reason || "Connection lost — reconnecting...");
+        if (!wasAuthenticated && sawError) {
+          setStatus("error", event.reason || "WebSocket connection failed — retrying...");
+        } else {
+          setStatus("disconnected", event.reason || "Connection lost — reconnecting...");
+        }
         scheduleReconnect();
       } else {
         setStatus("disconnected");
@@ -717,10 +740,8 @@ async function connect({ force = false } = {}) {
     });
 
     socket.addEventListener("error", () => {
-      if (ws !== socket) return;
-      if (status !== "auth_error") {
-        setStatus("error", "WebSocket connection failed. Check Relay URL.");
-      }
+      if (ws !== socket || intentionalClose || status === "auth_error") return;
+      hadSocketError = true;
     });
   } finally {
     connectPromise = null;
@@ -969,23 +990,13 @@ function prepareTabLoadWaiter(
   return { start, cancel };
 }
 
-async function execInTab(tabId, func, args = [], { timeoutMs = 0, injectImmediately = false, signal = undefined } = {}) {
-  throwIfAborted(signal);
-  const details = {
-    target: { tabId },
-    func,
-    args,
-    ...(injectImmediately ? { injectImmediately: true } : {}),
-  };
-  const runPromise = chrome.scripting.executeScript(details);
-
-  let results;
+async function raceScriptExecution(runPromise, tabId, { timeoutMs = 0, signal = undefined } = {}) {
   if (timeoutMs > 0 || signal) {
     runPromise.catch(() => {});
     let timer = null;
     let onAbort = null;
     try {
-      results = await Promise.race([
+      return await Promise.race([
         runPromise,
         new Promise((_, reject) => {
           if (timeoutMs > 0) {
@@ -1009,14 +1020,60 @@ async function execInTab(tabId, func, args = [], { timeoutMs = 0, injectImmediat
       if (timer) clearTimeout(timer);
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     }
-  } else {
-    results = await runPromise;
   }
+  return runPromise;
+}
+
+async function execInTab(tabId, func, args = [], { timeoutMs = 0, injectImmediately = false, signal = undefined } = {}) {
+  throwIfAborted(signal);
+  const details = {
+    target: { tabId },
+    func,
+    args,
+    ...(injectImmediately ? { injectImmediately: true } : {}),
+  };
+  const results = await raceScriptExecution(chrome.scripting.executeScript(details), tabId, {
+    timeoutMs,
+    signal,
+  });
 
   if (!results || results.length === 0) {
     throw new Error("Script execution returned no result (page may be restricted).");
   }
   return results[0].result;
+}
+
+// --- On-Demand Isolated-World Page Helpers (P2-2) ---
+
+const helperInjectedTabs = new Set();
+
+async function injectPageHelpers(tabId, { timeoutMs = 0, injectImmediately = false, signal = undefined } = {}) {
+  throwIfAborted(signal);
+  const helperTimeout = timeoutMs > 0 ? Math.min(timeoutMs, 5000) : 5000;
+  const details = {
+    target: { tabId },
+    files: ["page-helpers.js"],
+    ...(injectImmediately ? { injectImmediately: true } : {}),
+  };
+  await raceScriptExecution(chrome.scripting.executeScript(details), tabId, {
+    timeoutMs: helperTimeout,
+    signal,
+  });
+  helperInjectedTabs.add(tabId);
+}
+
+export async function execPageTool(tabId, func, args = [], opts = {}) {
+  if (!helperInjectedTabs.has(tabId)) {
+    await injectPageHelpers(tabId, opts);
+  }
+  const res = await execInTab(tabId, func, args, opts);
+  // Self-heal if page navigated silently (e.g. fast SPA/bfcache reload) and wiped window.__agPageHelpers
+  if (res && res.__agNeedsHelpers) {
+    helperInjectedTabs.delete(tabId);
+    await injectPageHelpers(tabId, opts);
+    return execInTab(tabId, func, args, opts);
+  }
+  return res;
 }
 
 // --- Session-persisted Overlay Tab Registry (P0-5) ---
@@ -1081,6 +1138,7 @@ async function untrackOverlayTab(tabId) {
 
 if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
+    helperInjectedTabs.delete(tabId);
     untrackOverlayTab(tabId).catch(() => {});
   });
 }
@@ -1088,6 +1146,7 @@ if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
 if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (changeInfo?.status === "loading") {
+      helperInjectedTabs.delete(tabId);
       untrackOverlayTab(tabId).catch(() => {});
     }
   });
@@ -1101,6 +1160,15 @@ function getOverlayAccentColor(overrideColor) {
     tabGroups.DEFAULT_GROUP_COLOR
   );
   return GROUP_COLOR_HEX[key] || "#3b82f6";
+}
+
+export async function resolveOverlayAccent(payload = {}) {
+  if (payload.accentColor) return payload.accentColor;
+  let colorName = payload.groupColor;
+  if (!colorName && typeof payload.groupId === "number" && payload.groupId >= 0) {
+    colorName = await tabGroups.getGroupColor(payload.groupId);
+  }
+  return getOverlayAccentColor(colorName);
 }
 
 function shortLabel(text, fallback = "element") {
@@ -1147,7 +1215,7 @@ async function showOverlayOnTab(tabId, payload = {}, { waitForGlide = false, tab
       ? payload.glideMs
       : configuredGlide
     : 0;
-  const accentColor = payload.accentColor || getOverlayAccentColor(payload.groupColor);
+  const accentColor = await resolveOverlayAccent(payload);
   const fullPayload = { ...payload, glideMs: effectiveGlide, accentColor };
   const execOpts = { timeoutMs: OVERLAY_EXEC_TIMEOUT_MS, injectImmediately: true, signal };
 
@@ -1669,6 +1737,7 @@ async function dispatchAction(action, params, signal = undefined) {
           {
             kind: "navigate",
             label: `Antigravity · Opened ${shortLabel(host, "page")}`,
+            groupId: groupResult?.groupId ?? finalTab.groupId,
             groupColor: params.groupColor,
           },
           { tabActive: Boolean(finalTab.active), signal }
@@ -1735,6 +1804,7 @@ async function dispatchAction(action, params, signal = undefined) {
           {
             kind: "navigate",
             label: `Antigravity · Navigated to ${shortLabel(host, "page")}`,
+            groupId: groupResult?.groupId ?? finalTab.groupId,
             groupColor: params.groupColor,
           },
           { tabActive: Boolean(finalTab.active), signal }
@@ -1819,20 +1889,21 @@ async function dispatchAction(action, params, signal = undefined) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
+      const groupResult = await maybeAutoGroupTab(tab, params);
       if (tab.status !== "loading") {
         await showOverlayOnTab(
           tab.id,
           {
             kind: "badge",
             label: "Antigravity · Inspecting page…",
+            groupId: groupResult?.groupId ?? tab.groupId,
             groupColor: params.groupColor,
           },
           { tabActive: Boolean(tab.active), signal }
         );
       }
       try {
-        return await execInTab(
+        const snap = await execPageTool(
           tab.id,
           pageSnapshot,
           [
@@ -1848,6 +1919,12 @@ async function dispatchAction(action, params, signal = undefined) {
             signal,
           }
         );
+        if (snap && Array.isArray(snap.crossOriginFrames)) {
+          const allowedFrames = snap.crossOriginFrames.filter((f) => f?.src && !isTabBlocked(f.src));
+          if (allowedFrames.length > 0) snap.crossOriginFrames = allowedFrames;
+          else delete snap.crossOriginFrames;
+        }
+        return snap;
       } catch (err) {
         if (tab.status === "loading" && /Timed out/i.test(String(err?.message || err))) {
           throw new Error(
@@ -1932,13 +2009,13 @@ async function dispatchAction(action, params, signal = undefined) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
+      const groupResult = await maybeAutoGroupTab(tab, params);
       let x = params.x;
       let y = params.y;
       let targetMeta = null;
 
       if (typeof x !== "number" || typeof y !== "number") {
-        targetMeta = await execInTab(
+        targetMeta = await execPageTool(
           tab.id,
           pageResolveTarget,
           [{ ref: params.ref, selector: params.selector, text: params.text }],
@@ -1965,6 +2042,7 @@ async function dispatchAction(action, params, signal = undefined) {
           rect: targetMeta?.rect || null,
           button: params.button || "left",
           clickCount: params.clickCount || 1,
+          groupId: groupResult?.groupId ?? tab.groupId,
           groupColor: params.groupColor,
         },
         { waitForGlide: true, tabActive: Boolean(tab.active), signal }
@@ -1979,11 +2057,12 @@ async function dispatchAction(action, params, signal = undefined) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
+      const groupResult = await maybeAutoGroupTab(tab, params);
+      const overlayGroupId = groupResult?.groupId ?? tab.groupId;
       let targetMeta = null;
       const tabActive = Boolean(tab.active);
       if (params.ref || params.selector) {
-        targetMeta = await execInTab(
+        targetMeta = await execPageTool(
           tab.id,
           pageResolveTarget,
           [{ ref: params.ref, selector: params.selector }],
@@ -2001,6 +2080,7 @@ async function dispatchAction(action, params, signal = undefined) {
             x: targetMeta.x,
             y: targetMeta.y,
             rect: targetMeta.rect || null,
+            groupId: overlayGroupId,
             groupColor: params.groupColor,
           },
           { waitForGlide: true, tabActive, signal }
@@ -2013,6 +2093,7 @@ async function dispatchAction(action, params, signal = undefined) {
           {
             kind: "type",
             label: "Antigravity · Typing text…",
+            groupId: overlayGroupId,
             groupColor: params.groupColor,
           },
           { tabActive, signal }
@@ -2039,7 +2120,7 @@ async function dispatchAction(action, params, signal = undefined) {
             signal,
           }).catch(() => false);
           if (!safeToClear) {
-            await execInTab(
+            await execPageTool(
               tab.id,
               pageResolveTarget,
               [{ ref: params.ref, selector: params.selector, ensureFocus: true }],
@@ -2074,12 +2155,13 @@ async function dispatchAction(action, params, signal = undefined) {
       assertUrlAllowed(tab.url);
       if (!params.key) throw new Error("press_key requires key.");
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
+      const groupResult = await maybeAutoGroupTab(tab, params);
       await showOverlayOnTab(
         tab.id,
         {
           kind: "badge",
           label: `Antigravity · Pressing ${shortLabel(params.key, "key")}`,
+          groupId: groupResult?.groupId ?? tab.groupId,
           groupColor: params.groupColor,
         },
         { tabActive: Boolean(tab.active), signal }
@@ -2093,8 +2175,8 @@ async function dispatchAction(action, params, signal = undefined) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
-      const res = await execInTab(
+      const groupResult = await maybeAutoGroupTab(tab, params);
+      const res = await execPageTool(
         tab.id,
         pageSelectOption,
         [{ ref: params.ref, selector: params.selector, value: params.value }],
@@ -2109,6 +2191,7 @@ async function dispatchAction(action, params, signal = undefined) {
           x: res.x,
           y: res.y,
           rect: res.rect || null,
+          groupId: groupResult?.groupId ?? tab.groupId,
           groupColor: params.groupColor,
         },
         { tabActive: Boolean(tab.active), signal }
@@ -2121,18 +2204,20 @@ async function dispatchAction(action, params, signal = undefined) {
       assertUrlAllowed(tab.url);
       if (!Array.isArray(params.fields)) throw new Error("fill_form requires fields array.");
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
+      const groupResult = await maybeAutoGroupTab(tab, params);
+      const overlayGroupId = groupResult?.groupId ?? tab.groupId;
       const tabActive = Boolean(tab.active);
       await showOverlayOnTab(
         tab.id,
         {
           kind: "fill",
           label: `Antigravity · Filling ${params.fields.length} form field${params.fields.length === 1 ? "" : "s"}…`,
+          groupId: overlayGroupId,
           groupColor: params.groupColor,
         },
         { tabActive, signal }
       );
-      const results = await execInTab(tab.id, pageFillForm, [params.fields], {
+      const results = await execPageTool(tab.id, pageFillForm, [params.fields], {
         timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS,
         signal,
       });
@@ -2146,6 +2231,7 @@ async function dispatchAction(action, params, signal = undefined) {
             x: Math.round(lastRect.left + lastRect.width / 2),
             y: Math.round(lastRect.top + lastRect.height / 2),
             rect: lastRect,
+            groupId: overlayGroupId,
             groupColor: params.groupColor,
           },
           { tabActive, signal }
@@ -2155,7 +2241,7 @@ async function dispatchAction(action, params, signal = undefined) {
       let submitted = false;
       if (params.submitRef || params.submitSelector) {
         throwIfAborted(signal);
-        const targetMeta = await execInTab(
+        const targetMeta = await execPageTool(
           tab.id,
           pageResolveTarget,
           [{ ref: params.submitRef, selector: params.submitSelector }],
@@ -2173,6 +2259,7 @@ async function dispatchAction(action, params, signal = undefined) {
             x: targetMeta.x,
             y: targetMeta.y,
             rect: targetMeta.rect || null,
+            groupId: overlayGroupId,
             groupColor: params.groupColor,
           },
           { waitForGlide: true, tabActive, signal }
@@ -2188,8 +2275,8 @@ async function dispatchAction(action, params, signal = undefined) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
-      const res = await execInTab(tab.id, pageScroll, [params], {
+      const groupResult = await maybeAutoGroupTab(tab, params);
+      const res = await execPageTool(tab.id, pageScroll, [params], {
         timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS,
         signal,
       });
@@ -2209,6 +2296,7 @@ async function dispatchAction(action, params, signal = undefined) {
                 rect: res.rect,
               }
             : {}),
+          groupId: groupResult?.groupId ?? tab.groupId,
           groupColor: params.groupColor,
         },
         { tabActive: Boolean(tab.active), signal }
@@ -2220,12 +2308,13 @@ async function dispatchAction(action, params, signal = undefined) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
-      await maybeAutoGroupTab(tab, params);
+      const groupResult = await maybeAutoGroupTab(tab, params);
       await showOverlayOnTab(
         tab.id,
         {
           kind: "wait",
           label: `Antigravity · Waiting for ${shortLabel(params.text || params.selector || params.urlIncludes, "page")}…`,
+          groupId: groupResult?.groupId ?? tab.groupId,
           groupColor: params.groupColor,
         },
         { tabActive: Boolean(tab.active), signal }
@@ -2257,7 +2346,7 @@ async function dispatchAction(action, params, signal = undefined) {
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
           const sliceMs = Math.min(3000, Math.max(200, remaining));
-          const check = await execInTab(
+          const check = await execPageTool(
             tab.id,
             pageWaitForCondition,
             [
@@ -2276,6 +2365,9 @@ async function dispatchAction(action, params, signal = undefined) {
           });
           throwIfAborted(signal);
           if (blockedError) throw blockedError;
+          if (check?.error) {
+            throw new Error(check.error);
+          }
           if (check?.matched) {
             return { matched: true, ...check };
           }
@@ -2290,12 +2382,28 @@ async function dispatchAction(action, params, signal = undefined) {
       const needsTab =
         typeof params.tabId === "number" ||
         !params.url ||
-        String(params.url).startsWith("blob:");
+        String(params.url).startsWith("blob:") ||
+        DATA_PDF_RE.test(String(params.url));
       const tab = needsTab ? await resolveTab(params.tabId) : null;
+      let groupResult = null;
       if (tab) {
         assertUrlAllowed(tab.url, { allowPdfViewer: true });
-        await maybeAutoGroupTab(tab, params);
+        groupResult = await maybeAutoGroupTab(tab, params);
       }
+      const overlayGroupId = groupResult?.groupId ?? tab?.groupId;
+      const showPdfPill = async (label) => {
+        if (!tab) return;
+        await showOverlayOnTab(
+          tab.id,
+          {
+            kind: "badge",
+            label,
+            groupId: overlayGroupId,
+            groupColor: params.groupColor,
+          },
+          { tabActive: Boolean(tab.active), signal }
+        );
+      };
       const maxBytes = Math.min(Math.max(Number(params.maxBytes) || 26214400, 1024), 29 * 1024 * 1024);
 
       let targetUrl = params.url || (tab ? extractViewerPdfUrl(tab.url) : "");
@@ -2304,8 +2412,10 @@ async function dispatchAction(action, params, signal = undefined) {
       }
 
       // Restrict allowed schemes (file:// is additionally blocked by DEFAULT_DENYLIST unless explicitly removed)
-      if (!/^(https?:\/\/|file:\/\/|blob:)/i.test(targetUrl)) {
-        throw new Error("fetch_pdf only supports http://, https://, blob:, or explicitly allowed file:// PDF URLs.");
+      if (!/^(https?:\/\/|file:\/\/|blob:)/i.test(targetUrl) && !DATA_PDF_RE.test(targetUrl)) {
+        throw new Error(
+          "fetch_pdf only supports http://, https://, blob:, data:application/pdf;base64, or explicitly allowed file:// PDF URLs."
+        );
       }
 
       // If current page is an HTML wrapper containing an embedded PDF, discover it with the lightweight probe
@@ -2316,7 +2426,7 @@ async function dispatchAction(action, params, signal = undefined) {
         /^https?:\/\//i.test(targetUrl)
       ) {
         assertUrlAllowed(targetUrl);
-        const embeds = await execInTab(tab.id, pageFindPdfEmbeds, [], {
+        const embeds = await execPageTool(tab.id, pageFindPdfEmbeds, [], {
           timeoutMs: 5000,
           signal,
         }).catch(() => []);
@@ -2325,9 +2435,55 @@ async function dispatchAction(action, params, signal = undefined) {
         }
       }
 
+      if (DATA_PDF_RE.test(targetUrl)) {
+        if (tab) assertUrlAllowed(tab.url);
+        const commaIdx = targetUrl.indexOf(",");
+        const b64 = targetUrl.slice(commaIdx + 1).replace(/\s+/g, "");
+        const estimatedBytes = Math.floor((b64.length * 3) / 4);
+        if (estimatedBytes > maxBytes) {
+          throw new Error(
+            `Embedded data: PDF is ~${estimatedBytes} bytes, exceeding maxBytes (${maxBytes}).`
+          );
+        }
+        let headBytes;
+        try {
+          headBytes = base64ToBytes(b64.slice(0, 8));
+        } catch {
+          throw new Error("Embedded data: resource is not valid base64 PDF data.");
+        }
+        if (!hasPdfMagicBytes(headBytes)) {
+          throw new Error("Embedded data: resource is not a valid PDF (missing %PDF header).");
+        }
+        await showPdfPill("Antigravity · Fetching PDF…");
+        let bytes;
+        try {
+          bytes = base64ToBytes(b64);
+        } catch {
+          throw new Error("Embedded data: resource is not valid base64 PDF data.");
+        }
+        if (bytes.byteLength > maxBytes) {
+          throw new Error(
+            `Embedded data: PDF is ${bytes.byteLength} bytes, exceeding maxBytes (${maxBytes}).`
+          );
+        }
+        if (!hasPdfMagicBytes(bytes)) {
+          throw new Error("Embedded data: resource is not a valid PDF (missing %PDF header).");
+        }
+        const uploaded = await uploadBlobBytes(
+          bytes,
+          "application/pdf",
+          guessFilename(tab?.url || "embedded.pdf", "application/pdf"),
+          signal
+        );
+        const mb = (uploaded.sizeBytes / (1024 * 1024)).toFixed(1);
+        await showPdfPill(`Antigravity · Uploaded PDF (${mb} MB)`);
+        return { ...uploaded, sourceUrl: "data:application/pdf;base64,...", isPdf: true };
+      }
+
       if (targetUrl.startsWith("blob:")) {
         if (!tab) throw new Error("blob: PDF requires an open browser tab context.");
         assertUrlAllowed(tab.url);
+        await showPdfPill("Antigravity · Fetching PDF…");
         const opened = await execInTab(tab.id, pageOpenBlobPdf, [targetUrl, maxBytes], {
           timeoutMs: PDF_FETCH_TIMEOUT_MS,
           injectImmediately: true,
@@ -2343,6 +2499,8 @@ async function dispatchAction(action, params, signal = undefined) {
             guessFilename(tab.url || "blob.pdf", "application/pdf"),
             signal
           );
+          const mb = (uploaded.sizeBytes / (1024 * 1024)).toFixed(1);
+          await showPdfPill(`Antigravity · Uploaded PDF (${mb} MB)`);
           return { ...uploaded, sourceUrl: targetUrl, isPdf: true };
         } finally {
           await execInTab(tab.id, pageCloseBlob, [opened.handleId], {
@@ -2357,6 +2515,7 @@ async function dispatchAction(action, params, signal = undefined) {
         throw new Error("Local file:// fetch_pdf requests must end with .pdf.");
       }
 
+      await showPdfPill("Antigravity · Fetching PDF…");
       let fetched;
       try {
         fetched = await fetch(targetUrl, {
@@ -2399,6 +2558,8 @@ async function dispatchAction(action, params, signal = undefined) {
 
       const filename = guessFilename(fetched.url || targetUrl, "application/pdf");
       const uploaded = await uploadBlobBytes(bytes, "application/pdf", filename, signal);
+      const mb = (uploaded.sizeBytes / (1024 * 1024)).toFixed(1);
+      await showPdfPill(`Antigravity · Uploaded PDF (${mb} MB)`);
 
       return {
         ...uploaded,

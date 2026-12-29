@@ -229,6 +229,7 @@ export function createMockChrome({
         return { ...g };
       },
       onRemoved: makeEvent("tabGroups.onRemoved"),
+      onUpdated: makeEvent("tabGroups.onUpdated"),
     },
     debugger: {
       async attach(target, version) {
@@ -253,7 +254,8 @@ export function createMockChrome({
       },
     },
     runtime: {
-      getManifest: () => ({ version: "1.2.0" }),
+      id: "my-ext-id",
+      getManifest: () => ({ version: "1.4.0" }),
       onMessage: makeEvent("runtime.onMessage"),
       onInstalled: makeEvent("runtime.onInstalled"),
       onStartup: makeEvent("runtime.onStartup"),

@@ -58,7 +58,7 @@ test("P1-2: same-tab commands serialize FIFO, errors do not poison queue, cross-
       { id: 20, windowId: 1, active: false, url: "https://example.com/b", status: "complete" },
     ],
     executeScriptImpl: async ({ target, func, args }) => {
-      const fnName = func.name;
+      const fnName = func?.name;
       if (fnName === "pageSnapshot") {
         events.push(`start:${target.tabId}`);
         if (target.tabId === 10 && args[0]?.maxTextChars === 1111) {

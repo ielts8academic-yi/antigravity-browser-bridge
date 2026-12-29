@@ -44,17 +44,18 @@ antigravity-browser-bridge/
 │   ├── tsconfig.json
 │   ├── wrangler.jsonc
 │   └── src/
-│       ├── index.ts                   # Auth, routing, REST API, sequential MCP /mcp (v1.3.0)
+│       ├── index.ts                   # Auth, routing, REST API, sequential MCP /mcp (v1.4.0)
 │       ├── hub.ts                     # BridgeHub DO (WS hibernation, evicted-socket guard, O(1) SQLite blobs)
 │       └── tools.ts                   # 20 MCP tool schemas & descriptions
-├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.3.0)
-│   ├── manifest.json                  # Unchanged MV3 permissions (tabs, tabGroups, activeTab, scripting, debugger, storage, alarms)
+├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.4.0, Chrome 116+)
+│   ├── manifest.json                  # 6 minimal MV3 permissions (tabs, tabGroups, scripting, debugger, storage, alarms)
 │   ├── url-guard.js                   # Hardened, WeakMap-cached denylist (wrapper-scheme & DNS-dot safe)
-│   ├── tab-groups.js                  # Smart Auto-Group + MV3-hydrated group manager
-│   ├── agent-overlay.js               # Two-tier GPU-composited cursor overlay + hidden-tab fast path
-│   ├── background.js                  # Service worker (per-tab queue, cancel, 900 KB WS guard, timeouts, smart retries)
-│   ├── cdp.js                         # chrome.debugger helper (case-insensitive keys, cssContentSize, CSP-safe evalInPage)
-│   ├── page-tools.js                  # Single-pass DOM/Shadow DOM, WeakRef refs, chunked blob PDF & hardened forms
+│   ├── tab-groups.js                  # Smart Auto-Group + color cache + resilient per-tab ungroup fallback
+│   ├── agent-overlay.js               # Closed Shadow DOM cursor overlay, fade sync & rAF first draw
+│   ├── background.js                  # Service worker (execPageTool, group-colored overlay, data: PDF, safe badges, WS error polish)
+│   ├── cdp.js                         # chrome.debugger helper (mouse buttons mask, DevTools-aware detachAll, keys, CSP-safe evalInPage)
+│   ├── page-helpers.js                # On-demand isolated-world Shadow DOM & same-origin iframe traversal helper
+│   ├── page-tools.js                  # Standalone tools using __agPageHelpers, cross-realm setters, maxTextChars: 0, chunked blob PDF
 │   ├── popup.html / popup.css / popup.js # Dirty-safe popup sync, diffed log & async button locks
 │   └── icons/icon{16,48,128}.png
 ├── tests/                             # Zero-dependency Node.js 22 unit test suite (node --test tests/*.test.mjs)
@@ -67,6 +68,6 @@ antigravity-browser-bridge/
 │       ├── SKILL.md
 │       └── scripts/bridge-cli.mjs
 └── bundles/                           # Generated locally (gitignored) for release zips
-    ├── antigravity-browser-extension-v1.3.0.zip
+    ├── antigravity-browser-extension-v1.4.0.zip
     └── my-browser-bridge-skill-v1.3.0.zip
 ```
