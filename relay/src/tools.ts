@@ -48,7 +48,11 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         url: { type: "string", description: "Full http:// or https:// URL to open." },
-        active: { type: "boolean", description: "Bring the new tab to the front (default true)." },
+        active: {
+          type: "boolean",
+          description:
+            "Bring the new tab to the front. Omit to respect the user's Follow Agent setting (opens in background when Follow Agent is OFF, foreground when ON); pass true or false to override.",
+        },
         waitForLoad: { type: "boolean", description: "Wait until loading completes (default true)." },
         group: {
           type: "boolean",

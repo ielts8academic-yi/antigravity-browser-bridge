@@ -44,22 +44,22 @@ antigravity-browser-bridge/
 │   ├── tsconfig.json
 │   ├── wrangler.jsonc
 │   └── src/
-│       ├── index.ts                   # Auth, routing, REST API, Streamable HTTP /mcp (v1.2.0)
-│       ├── hub.ts                     # BridgeHub DO (WS hibernation, zombie eviction + SQLite blobs)
+│       ├── index.ts                   # Auth, routing, REST API, sequential MCP /mcp (v1.3.0)
+│       ├── hub.ts                     # BridgeHub DO (WS hibernation, evicted-socket guard, O(1) SQLite blobs)
 │       └── tools.ts                   # 20 MCP tool schemas & descriptions
-├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.2.0)
+├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.3.0)
 │   ├── manifest.json                  # Unchanged MV3 permissions (tabs, tabGroups, activeTab, scripting, debugger, storage, alarms)
 │   ├── url-guard.js                   # Hardened, WeakMap-cached denylist (wrapper-scheme & DNS-dot safe)
 │   ├── tab-groups.js                  # Smart Auto-Group + MV3-hydrated group manager
 │   ├── agent-overlay.js               # Two-tier GPU-composited cursor overlay + hidden-tab fast path
-│   ├── background.js                  # Service worker (singleflight WS, scoped cleanup, race-free nav waiter)
-│   ├── cdp.js                         # chrome.debugger helper + memoized hydration & self-heal
-│   ├── page-tools.js                  # Single-pass DOM/Shadow DOM snapshot, WeakRef refs & MutationObserver wait
-│   ├── popup.html / popup.css / popup.js
+│   ├── background.js                  # Service worker (per-tab queue, cancel, 900 KB WS guard, timeouts, smart retries)
+│   ├── cdp.js                         # chrome.debugger helper (case-insensitive keys, cssContentSize, CSP-safe evalInPage)
+│   ├── page-tools.js                  # Single-pass DOM/Shadow DOM, WeakRef refs, chunked blob PDF & hardened forms
+│   ├── popup.html / popup.css / popup.js # Dirty-safe popup sync, diffed log & async button locks
 │   └── icons/icon{16,48,128}.png
 ├── tests/                             # Zero-dependency Node.js 22 unit test suite (node --test tests/*.test.mjs)
 ├── agent-kit/                         # Portable multi-account client tools
-│   ├── bridge-cli.mjs                 # Zero-dependency Node.js 22 CLI
+│   ├── bridge-cli.mjs                 # Zero-dependency Node.js 22 CLI (v1.3.0, --active | --background)
 │   ├── mcp-stdio.mjs                  # Optional local stdio MCP proxy
 │   ├── mcp_config.example.json        # Local App/CLI/IDE Streamable HTTP MCP snippet
 │   ├── SKILL.md                       # Antigravity Web App-first skill definition
@@ -67,5 +67,6 @@ antigravity-browser-bridge/
 │       ├── SKILL.md
 │       └── scripts/bridge-cli.mjs
 └── bundles/                           # Generated locally (gitignored) for release zips
-    └── antigravity-browser-extension-v1.2.0.zip
+    ├── antigravity-browser-extension-v1.3.0.zip
+    └── my-browser-bridge-skill-v1.3.0.zip
 ```

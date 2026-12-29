@@ -237,7 +237,7 @@ export function pageSnapshot(options = {}) {
 
 export function pageResolveTarget(params = {}) {
   const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
-  const { ref, selector, text, focus = false, selectAll = false } = params;
+  const { ref, selector, text, ensureFocus = false } = params;
 
   const queryOneDeep = (sel) => {
     try {
@@ -283,6 +283,27 @@ export function pageResolveTarget(params = {}) {
     return out;
   };
 
+  const isVisible = (node) => {
+    if (!node || node.hidden) return false;
+    if (node.style && (node.style.display === "none" || node.style.visibility === "hidden")) return false;
+    if (typeof node.checkVisibility === "function") {
+      try {
+        if (!node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      } catch {
+        // fallback below
+      }
+    }
+    const r = node.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    if (typeof node.checkVisibility !== "function" && typeof window.getComputedStyle === "function") {
+      const style = window.getComputedStyle(node);
+      if (style && (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const unwrapRef = (r) => {
     if (!r || !(window.__agRefs instanceof Map)) return null;
     const raw = window.__agRefs.get(r);
@@ -295,14 +316,27 @@ export function pageResolveTarget(params = {}) {
     el = queryOneDeep(selector);
   }
   if (!el && text) {
-    const needle = String(text).trim().toLowerCase();
+    const needle = String(text).replace(/\s+/g, " ").trim().toLowerCase();
     const candidates = queryAllDeep(
       "button, a, [role='button'], [role='link'], input[type='submit'], input[type='button'], label"
     );
-    el =
-      candidates.find((c) => (c.textContent || c.value || c.getAttribute("aria-label") || "").trim().toLowerCase() === needle) ||
-      candidates.find((c) => (c.textContent || c.value || c.getAttribute("aria-label") || "").trim().toLowerCase().includes(needle)) ||
-      null;
+    let partialMatch = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!isVisible(c)) continue;
+      const lbl = String(c.textContent || c.value || c.getAttribute("aria-label") || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+      if (lbl === needle) {
+        el = c;
+        break;
+      }
+      if (!partialMatch && lbl.includes(needle)) {
+        partialMatch = c;
+      }
+    }
+    if (!el) el = partialMatch;
   }
 
   if (!el) {
@@ -316,20 +350,15 @@ export function pageResolveTarget(params = {}) {
 
   el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
   const rect = el.getBoundingClientRect();
+  if (rect.width < 1 || rect.height < 1) {
+    return {
+      found: false,
+      error: `Target element (${ref || selector || text}) is hidden or zero-sized (${Math.round(rect.width)}x${Math.round(rect.height)}).`,
+    };
+  }
 
-  if (focus) {
+  if (ensureFocus && typeof el.focus === "function") {
     el.focus();
-    if (selectAll) {
-      if (typeof el.select === "function") {
-        el.select();
-      } else if (el.isContentEditable) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-    }
   }
 
   return {
@@ -348,7 +377,10 @@ export function pageResolveTarget(params = {}) {
     },
     tag: el.tagName.toLowerCase(),
     type: el.getAttribute("type") || undefined,
-    text: (el.textContent || el.value || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 100),
+    text: String(el.textContent || el.value || el.getAttribute("aria-label") || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100),
   };
 }
 
@@ -461,77 +493,153 @@ export function pageFillForm(fields = []) {
     return visit(document);
   };
 
-  const results = [];
-  for (const field of fields) {
-    let el = null;
-    if (field.ref && window.__agRefs instanceof Map) {
-      const raw = window.__agRefs.get(field.ref);
-      el = raw && typeof raw.deref === "function" ? raw.deref() : raw;
-      if (el && !el.isConnected) el = null;
-    }
-    if (!el && field.selector) el = queryOneDeep(field.selector);
-    if (!el) {
-      results.push({ target: field.ref || field.selector, ok: false, error: "Not found" });
-      continue;
-    }
+  const parseBool = (val) => {
+    if (typeof val === "boolean") return val;
+    if (typeof val === "number") return val !== 0;
+    const s = String(val ?? "").trim().toLowerCase();
+    if (s === "false" || s === "0" || s === "no" || s === "off" || s === "") return false;
+    return true;
+  };
 
-    el.scrollIntoView({ behavior: "instant", block: "center" });
-    const r = el.getBoundingClientRect();
-    const box = {
+  const results = [];
+  let lastFilledEl = null;
+  let lastResultIndex = -1;
+
+  for (const field of fields) {
+    const target = field.ref || field.selector || "(unknown)";
+    try {
+      let el = null;
+      if (field.ref && window.__agRefs instanceof Map) {
+        const raw = window.__agRefs.get(field.ref);
+        el = raw && typeof raw.deref === "function" ? raw.deref() : raw || null;
+        if (el && !el.isConnected) el = null;
+      }
+      if (!el && field.selector) el = queryOneDeep(field.selector);
+      if (!el) {
+        results.push({ target, ok: false, error: "Not found" });
+        continue;
+      }
+
+      const kind =
+        field.type ||
+        (el.tagName === "SELECT"
+          ? "select"
+          : el.type === "checkbox"
+            ? "checkbox"
+            : el.type === "radio"
+              ? "radio"
+              : "text");
+
+      if (kind === "checkbox" || kind === "radio") {
+        if (el.tagName !== "INPUT" && el.getAttribute?.("role") !== kind) {
+          results.push({
+            target,
+            ok: false,
+            error: `Expected ${kind} input, found <${String(el.tagName || "node").toLowerCase()}>`,
+          });
+          continue;
+        }
+        const desired = parseBool(field.value);
+        const current = Boolean(el.checked);
+        let changed = false;
+        // Radios cannot be unchecked by clicking the checked radio itself
+        if (kind === "radio" && !desired) {
+          changed = false;
+        } else if (current !== desired) {
+          changed = true;
+          el.click(); // natively dispatches input + change once
+          if (Boolean(el.checked) !== desired && !el.disabled) {
+            el.checked = desired;
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+        results.push({ target, ok: true, checked: Boolean(el.checked), changed });
+        lastFilledEl = el;
+        lastResultIndex = results.length - 1;
+      } else if (kind === "select") {
+        if (el.tagName !== "SELECT") {
+          results.push({
+            target,
+            ok: false,
+            error: `Expected <select>, found <${String(el.tagName || "node").toLowerCase()}>`,
+          });
+          continue;
+        }
+        const valStr = String(field.value ?? "");
+        const lower = valStr.toLowerCase();
+        const opts = Array.from(el.options || []);
+        const opt =
+          opts.find((o) => o.value === valStr) ||
+          opts.find((o) => o.text.trim().toLowerCase() === lower) ||
+          opts.find((o) => o.text.trim().toLowerCase().includes(lower));
+        if (!opt) {
+          results.push({ target, ok: false, error: `Option "${valStr}" not found` });
+          continue;
+        }
+        const setter = window?.HTMLSelectElement?.prototype
+          ? Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set
+          : null;
+        if (typeof setter === "function") setter.call(el, opt.value);
+        else el.value = opt.value;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        results.push({ target, ok: true, value: opt.value });
+        lastFilledEl = el;
+        lastResultIndex = results.length - 1;
+      } else {
+        const strVal = String(field.value ?? "");
+        if (el.isContentEditable) {
+          el.focus?.();
+          el.textContent = strVal;
+          let ev;
+          try {
+            ev =
+              typeof InputEvent === "function"
+                ? new InputEvent("input", { bubbles: true, inputType: "insertText", data: strVal })
+                : new Event("input", { bubbles: true });
+          } catch {
+            ev = new Event("input", { bubbles: true });
+          }
+          el.dispatchEvent(ev);
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        } else if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+          const proto =
+            el.tagName === "TEXTAREA"
+              ? window?.HTMLTextAreaElement?.prototype
+              : window?.HTMLInputElement?.prototype;
+          const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
+          el.focus?.();
+          if (typeof setter === "function") setter.call(el, strVal);
+          else el.value = strVal;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        } else {
+          results.push({
+            target,
+            ok: false,
+            error: `Element <${String(el.tagName || "node").toLowerCase()}> is not a fillable input, textarea, or contenteditable.`,
+          });
+          continue;
+        }
+        results.push({ target, ok: true });
+        lastFilledEl = el;
+        lastResultIndex = results.length - 1;
+      }
+    } catch (err) {
+      results.push({ target, ok: false, error: String(err?.message || err) });
+    }
+  }
+
+  // Single layout read at the end for the overlay focus highlight box
+  if (lastFilledEl && lastResultIndex >= 0) {
+    lastFilledEl.scrollIntoView?.({ behavior: "instant", block: "center" });
+    const r = lastFilledEl.getBoundingClientRect();
+    results[lastResultIndex].rect = {
       left: Math.round(r.left),
       top: Math.round(r.top),
       width: Math.round(r.width),
       height: Math.round(r.height),
     };
-    const kind =
-      field.type ||
-      (el.tagName === "SELECT"
-        ? "select"
-        : el.type === "checkbox"
-          ? "checkbox"
-          : el.type === "radio"
-            ? "radio"
-            : "text");
-
-    if (kind === "checkbox" || kind === "radio") {
-      const desired = Boolean(field.value);
-      if (Boolean(el.checked) !== desired) {
-        el.click();
-      }
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      results.push({ target: field.ref || field.selector, ok: true, checked: Boolean(el.checked), rect: box });
-    } else if (kind === "select") {
-      const target = String(field.value);
-      const lower = target.toLowerCase();
-      const opt =
-        Array.from(el.options).find((o) => o.value === target) ||
-        Array.from(el.options).find((o) => o.text.trim().toLowerCase() === lower) ||
-        Array.from(el.options).find((o) => o.text.trim().toLowerCase().includes(lower));
-      if (!opt) {
-        results.push({ target: field.ref || field.selector, ok: false, error: `Option "${target}" not found` });
-        continue;
-      }
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set;
-      if (setter) setter.call(el, opt.value);
-      else el.value = opt.value;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      results.push({ target: field.ref || field.selector, ok: true, value: opt.value, rect: box });
-    } else {
-      const proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      el.focus();
-      if (el.isContentEditable) {
-        el.textContent = String(field.value);
-      } else if (setter) {
-        setter.call(el, String(field.value));
-      } else {
-        el.value = String(field.value);
-      }
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      results.push({ target: field.ref || field.selector, ok: true, rect: box });
-    }
   }
   return results;
 }
@@ -804,16 +912,143 @@ export function pageCheckWait(params = {}) {
   return { matched: true, url: window.location.href, title: document.title };
 }
 
+export async function pageOpenBlobPdf(url, maxBytes) {
+  const STORE_KEY = "__agBlobHandles";
+  let res;
+  try {
+    res = await fetch(url, { credentials: "include" });
+  } catch (err) {
+    return { ok: false, error: `Failed to fetch blob URL: ${err?.message || err}` };
+  }
+  if (!res.ok) {
+    return { ok: false, error: `HTTP ${res.status} fetching ${url}` };
+  }
+
+  const contentLen = Number(res.headers.get("content-length") || 0);
+  if (contentLen > maxBytes) {
+    return { ok: false, error: `PDF exceeds maxBytes (${contentLen} > ${maxBytes})` };
+  }
+
+  const blob = await res.blob();
+  if (blob.size > maxBytes) {
+    return { ok: false, error: `PDF exceeds maxBytes (${blob.size} > ${maxBytes})` };
+  }
+  if (blob.size < 4) {
+    return { ok: false, error: "Fetched blob resource is too small to be a valid PDF." };
+  }
+
+  // Verify %PDF magic bytes BEFORE allocating or encoding the full file
+  const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  if (head[0] !== 0x25 || head[1] !== 0x50 || head[2] !== 0x44 || head[3] !== 0x46) {
+    return {
+      ok: false,
+      error: `Fetched blob resource is not a valid PDF (missing %PDF header, Content-Type: ${
+        blob.type || res.headers.get("content-type") || "unknown"
+      }).`,
+    };
+  }
+
+  if (!(window[STORE_KEY] instanceof Map)) {
+    window[STORE_KEY] = new Map();
+  }
+  const handleId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const expireTimer = setTimeout(() => {
+    window[STORE_KEY]?.delete(handleId);
+  }, 120_000);
+  window[STORE_KEY].set(handleId, { blob, expireTimer });
+
+  return {
+    ok: true,
+    handleId,
+    mimeType: blob.type || res.headers.get("content-type") || "application/pdf",
+    sizeBytes: blob.size,
+  };
+}
+
+export async function pageReadBlobChunk(handleId, offset, length) {
+  const STORE_KEY = "__agBlobHandles";
+  const entry = window[STORE_KEY]?.get(handleId);
+  if (!entry?.blob) {
+    return { ok: false, error: "Blob handle expired or not found." };
+  }
+  const slice = entry.blob.slice(offset, offset + length);
+  if (typeof FileReader !== "undefined") {
+    const base64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        resolve(comma === -1 ? "" : result.slice(comma + 1));
+      };
+      reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
+      reader.readAsDataURL(slice);
+    });
+    return { ok: true, base64, byteLength: slice.size };
+  }
+  // Fallback for environments without FileReader (e.g., Node unit tests)
+  const bytes = new Uint8Array(await slice.arrayBuffer());
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+  }
+  return { ok: true, base64: btoa(parts.join("")), byteLength: bytes.byteLength };
+}
+
+export function pageCloseBlob(handleId) {
+  const STORE_KEY = "__agBlobHandles";
+  const store = window[STORE_KEY];
+  if (store instanceof Map) {
+    const entry = store.get(handleId);
+    if (entry?.expireTimer) clearTimeout(entry.expireTimer);
+    store.delete(handleId);
+  }
+  return { ok: true };
+}
+
 export async function pageFetchBlobUrl(url, maxBytes) {
   const res = await fetch(url, { credentials: "include" });
   if (!res.ok) {
     return { ok: false, error: `HTTP ${res.status} fetching ${url}` };
   }
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
-    return { ok: false, error: `PDF exceeds maxBytes (${buf.byteLength} > ${maxBytes})` };
+  const contentLen = Number(res.headers.get("content-length") || 0);
+  if (contentLen > maxBytes) {
+    return { ok: false, error: `PDF exceeds maxBytes (${contentLen} > ${maxBytes})` };
   }
-  const bytes = new Uint8Array(buf);
+  const blob = await res.blob();
+  if (blob.size > maxBytes) {
+    return { ok: false, error: `PDF exceeds maxBytes (${blob.size} > ${maxBytes})` };
+  }
+  if (blob.size < 4) {
+    return { ok: false, error: "Fetched blob resource is too small to be a valid PDF." };
+  }
+  const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  if (head[0] !== 0x25 || head[1] !== 0x50 || head[2] !== 0x44 || head[3] !== 0x46) {
+    return {
+      ok: false,
+      error: `Fetched blob resource is not a valid PDF (missing %PDF header, Content-Type: ${
+        blob.type || res.headers.get("content-type") || "unknown"
+      }).`,
+    };
+  }
+  if (typeof FileReader !== "undefined") {
+    const base64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        resolve(comma === -1 ? "" : result.slice(comma + 1));
+      };
+      reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
+      reader.readAsDataURL(blob);
+    });
+    return {
+      ok: true,
+      mimeType: blob.type || res.headers.get("content-type") || "application/pdf",
+      sizeBytes: blob.size,
+      base64,
+    };
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
   const parts = [];
   const step = 0x8000;
   for (let i = 0; i < bytes.length; i += step) {
@@ -821,8 +1056,8 @@ export async function pageFetchBlobUrl(url, maxBytes) {
   }
   return {
     ok: true,
-    mimeType: res.headers.get("content-type") || "application/pdf",
-    sizeBytes: buf.byteLength,
+    mimeType: blob.type || res.headers.get("content-type") || "application/pdf",
+    sizeBytes: blob.size,
     base64: btoa(parts.join("")),
   };
 }

@@ -209,6 +209,12 @@ h1 {
   margin-top: 8px;
 }
 
+.btn:disabled,
+.chip-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .tabs {
   display: grid;
   grid-template-columns: repeat(5, 1fr);

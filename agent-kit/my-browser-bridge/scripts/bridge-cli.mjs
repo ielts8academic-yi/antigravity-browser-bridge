@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const BOOLEAN_FLAGS = new Set([
   "no-wait",
+  "active",
   "background",
   "full-page",
   "clear",
@@ -162,7 +163,7 @@ async function downloadBlob(cfg, blobId, outPath) {
 }
 
 function printHelp() {
-  console.log(`Antigravity Browser Bridge CLI (v1.1.0)
+  console.log(`Antigravity Browser Bridge CLI (v1.3.0)
 
 Env vars:
   BRIDGE_URL     Relay URL (required), e.g. https://antigravity-browser-bridge.you.workers.dev
@@ -172,7 +173,7 @@ Env vars:
 Commands:
   status [--no-live]
   tabs
-  open <url> [--no-wait] [--background] [--no-group] [--group-title NAME] [--group-color COLOR]
+  open <url> [--no-wait] [--active | --background] [--no-group] [--group-title NAME] [--group-color COLOR]
   navigate <url> [--tab ID] [--no-wait] [--no-group] [--group-title NAME] [--group-color COLOR]
   group [--tabs ID1,ID2 | --tab ID] [--group-id ID] [--title NAME] [--color COLOR] [--collapsed | --expanded]
   ungroup [--tabs ID1,ID2 | --tab ID] [--all]
@@ -232,7 +233,7 @@ async function main() {
     case "open":
       result = await apiCommand(cfg, "open_tab", {
         url: positional[0],
-        active: !flags.background,
+        ...(flags.background ? { active: false } : flags.active ? { active: true } : {}),
         waitForLoad: !flags["no-wait"],
         ...groupParams,
       });

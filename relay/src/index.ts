@@ -98,7 +98,7 @@ async function handleMcpMessage(
         capabilities: { tools: {} },
         serverInfo: {
           name: "antigravity-browser-bridge",
-          version: "1.2.0",
+          version: "1.3.0",
         },
         instructions:
           "Controls the user's connected Chrome/Brave browser via their local extension. Start with browser_status or browser_list_tabs. Tabs you open or act on are automatically grouped into the user's Antigravity tab group (or pass groupTitle/groupColor on browser_open_tab, or use browser_group_tabs/browser_ungroup_tabs). For automation, call browser_get_page_content to obtain element refs (e1, e2, ...), then pass refs to browser_click, browser_type, or browser_fill_form. Call browser_detach_debugger when finished to clear both the debugging banner and visual cursor overlay.",
@@ -357,7 +357,8 @@ export default {
 
     const blobMatch = path.match(/^\/api\/blob\/([a-zA-Z0-9_-]{8,80})$/);
     if (blobMatch && (request.method === "GET" || request.method === "DELETE")) {
-      if (!(await verifyToken(request, env, "agent"))) {
+      const requiredRole = request.method === "DELETE" ? "any" : "agent";
+      if (!(await verifyToken(request, env, requiredRole))) {
         return json({ ok: false, error: "Unauthorized" }, 401);
       }
       const fmt = url.searchParams.get("format") === "base64" ? "?format=base64" : "";
@@ -391,11 +392,18 @@ export default {
       }
 
       if (Array.isArray(parsed)) {
-        const responses = (
-          await Promise.all(
-            parsed.map((item) => handleMcpMessage(item as JsonRpcRequest, hub, url.origin, room))
-          )
-        ).filter((r): r is Record<string, unknown> => r !== null);
+        if (parsed.length > 20) {
+          return json({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "MCP batch exceeds maximum of 20 requests" },
+          }, 400);
+        }
+        const responses: Record<string, unknown>[] = [];
+        for (const item of parsed) {
+          const res = await handleMcpMessage(item as JsonRpcRequest, hub, url.origin, room);
+          if (res !== null) responses.push(res);
+        }
         if (responses.length === 0) {
           return new Response(null, { status: 202 });
         }

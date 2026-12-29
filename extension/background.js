@@ -20,7 +20,9 @@ import {
   pageScroll,
   pageFindPdfEmbeds,
   pageWaitForCondition,
-  pageFetchBlobUrl,
+  pageOpenBlobPdf,
+  pageReadBlobChunk,
+  pageCloseBlob,
 } from "./page-tools.js";
 
 const DEFAULT_SETTINGS = {
@@ -57,7 +59,15 @@ const GROUP_COLOR_HEX = {
 const MAX_LOG_ENTRIES = 25;
 const CHUNK_RAW_BYTES = 512 * 1024; // 512 KiB raw binary per HTTP chunk
 const CHUNK_CONCURRENCY = 3;
-const INLINE_SCREENSHOT_LIMIT = 400_000; // base64 chars before chunked blob upload
+const INLINE_SCREENSHOT_LIMIT = 750_000; // base64 chars before chunked blob upload (safely under 900 KB WS guard)
+const WS_SAFE_MAX_BYTES = 900_000; // Safe margin below Cloudflare Workers 1 MiB (1,048,576 B) WS limit
+const CHUNK_UPLOAD_TIMEOUT_MS = 20_000;
+const PDF_FETCH_TIMEOUT_MS = 30_000;
+const HEALTH_TEST_TIMEOUT_MS = 8_000;
+const OVERLAY_EXEC_TIMEOUT_MS = 5_000;
+const SNAPSHOT_EXEC_TIMEOUT_MS = 15_000;
+const BG_SCREENSHOT_TIMEOUT_MS = 10_000;
+const FULLPAGE_SCREENSHOT_TIMEOUT_MS = 15_000;
 const PING_INTERVAL_MS = 20_000;
 const PONG_STALE_MS = 55_000;
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -65,6 +75,27 @@ const AUTH_TIMEOUT_MS = 10_000;
 const HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000; // 5 min sparse DO lastSeen refresh
 const LOG_PERSIST_DEBOUNCE_MS = 500;
 const SESSION_OVERLAY_TABS_KEY = "ag_overlay_tabs_v1";
+
+const TAB_LOCKED_ACTIONS = new Set([
+  "navigate",
+  "activate_tab",
+  "close_tab",
+  "get_page_content",
+  "screenshot",
+  "click",
+  "type_text",
+  "press_key",
+  "select_option",
+  "fill_form",
+  "scroll",
+  "wait_for",
+  "eval_js",
+  "fetch_pdf",
+]);
+
+const utf8Encoder = new TextEncoder();
+const tabQueues = new Map(); // lockKey -> Promise
+const activeCommands = new Map(); // cmdId -> AbortController
 
 let settings = { ...DEFAULT_SETTINGS };
 let ws = null;
@@ -272,6 +303,151 @@ function startKeepaliveTimers(socket) {
   }, HEARTBEAT_INTERVAL_MS);
 }
 
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error(String(signal.reason || "Command cancelled"));
+  }
+}
+
+function sleep(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || "Cancelled"))
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || "Cancelled")));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function utf8ByteLength(str) {
+  // Fast path: 1 UTF-16 code unit encodes to at most 3 UTF-8 bytes
+  if (str.length * 3 <= WS_SAFE_MAX_BYTES) return str.length;
+  return utf8Encoder.encode(str).byteLength;
+}
+
+export function serializeSafeWsResponse(action, response) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(response);
+  } catch (err) {
+    return JSON.stringify({
+      type: "res",
+      id: response?.id,
+      ok: false,
+      error: `Failed to serialize response for "${action}": ${err?.message || err}`,
+    });
+  }
+
+  const bytes = utf8ByteLength(serialized);
+  if (bytes <= WS_SAFE_MAX_BYTES) return serialized;
+
+  // Tier 1: Preserve refs/structure for get_page_content by trimming text first
+  if (action === "get_page_content" && response?.ok && response.data && typeof response.data === "object") {
+    const trimmed = { ...response.data, payloadTruncated: true };
+    if (typeof trimmed.text === "string" && trimmed.text.length > 0) {
+      const overheadBytes = utf8Encoder.encode(serialized).byteLength - utf8Encoder.encode(trimmed.text).byteLength;
+      const budgetChars = Math.max(0, Math.floor((WS_SAFE_MAX_BYTES - overheadBytes - 4096) / 3));
+      trimmed.text = trimmed.text.slice(0, budgetChars);
+      trimmed.textTruncated = true;
+    }
+    let attempt = JSON.stringify({ ...response, data: trimmed });
+    if (utf8ByteLength(attempt) <= WS_SAFE_MAX_BYTES) return attempt;
+
+    // Secondary trim: cap links if page still huge
+    if (Array.isArray(trimmed.links) && trimmed.links.length > 20) {
+      trimmed.links = trimmed.links.slice(0, 20);
+      attempt = JSON.stringify({ ...response, data: trimmed });
+      if (utf8ByteLength(attempt) <= WS_SAFE_MAX_BYTES) return attempt;
+    }
+  }
+
+  // Tier 2: Trim giant tracking query strings in list_tabs
+  if (action === "list_tabs" && response?.ok && Array.isArray(response.data?.tabs)) {
+    const trimmedTabs = response.data.tabs.map((t) => ({
+      ...t,
+      title: typeof t.title === "string" ? t.title.slice(0, 160) : t.title,
+      url: typeof t.url === "string" && t.url.length > 512 ? `${t.url.slice(0, 512)}…` : t.url,
+    }));
+    const attempt = JSON.stringify({
+      ...response,
+      data: { ...response.data, tabs: trimmedTabs, urlsTruncated: true },
+    });
+    if (utf8ByteLength(attempt) <= WS_SAFE_MAX_BYTES) return attempt;
+  }
+
+  // Tier 3: Clean non-fatal error instead of dropping the WebSocket
+  const exactBytes = utf8Encoder.encode(serialized).byteLength;
+  return JSON.stringify({
+    type: "res",
+    id: response?.id,
+    ok: false,
+    error: `Response for "${action}" (${exactBytes.toLocaleString("en-US")} bytes) exceeds the 900 KB WebSocket limit. Narrow your query or return a smaller result.`,
+  });
+}
+
+function sendSafeResponse(socket, action, response) {
+  if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+  const payload = serializeSafeWsResponse(action, response);
+  try {
+    socket.send(payload);
+  } catch {
+    forceReconnect("WebSocket send failed — reconnecting...");
+  }
+}
+
+function withTabLock(lockKey, signal, fn) {
+  const prev = tabQueues.get(lockKey) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(() => {
+      throwIfAborted(signal);
+      return fn();
+    });
+  tabQueues.set(lockKey, next);
+  next
+    .finally(() => {
+      if (tabQueues.get(lockKey) === next) {
+        tabQueues.delete(lockKey);
+      }
+    })
+    .catch(() => {});
+  return next;
+}
+
+function abortAllActiveCommands(reason = "WebSocket disconnected") {
+  const err = new Error(reason);
+  for (const ctrl of activeCommands.values()) {
+    try {
+      ctrl.abort(err);
+    } catch {
+      // ignore
+    }
+  }
+  activeCommands.clear();
+}
+
+async function resolveLockKey(action, params) {
+  if (!TAB_LOCKED_ACTIONS.has(action)) return null;
+  if (action === "fetch_pdf" && params.url && !String(params.url).startsWith("blob:") && typeof params.tabId !== "number") {
+    return null; // Standalone URL fetch doesn't touch any tab (P1-5)
+  }
+  if (typeof params.tabId === "number") return `tab:${params.tabId}`;
+  const active = await resolveTab().catch(() => null);
+  return active ? `tab:${active.id}` : "tab:active";
+}
+
 function disconnect(reason = "") {
   intentionalClose = true;
   wsAuthenticated = false;
@@ -279,6 +455,7 @@ function disconnect(reason = "") {
   authSentAt = 0;
   lastPingSentAt = 0;
   stopTimers();
+  abortAllActiveCommands(reason || "WebSocket disconnected");
   lastPongAt = 0;
   chrome.alarms.clear("ag-reconnect").catch(() => {});
   if (logPersistTimer) {
@@ -301,6 +478,7 @@ function forceReconnect(reason = "Connection stalled — reconnecting...") {
   authSentAt = 0;
   lastPingSentAt = 0;
   stopTimers();
+  abortAllActiveCommands(reason);
   const dead = ws;
   ws = null;
   lastPongAt = 0;
@@ -463,20 +641,34 @@ async function connect({ force = false } = {}) {
         wsAuthenticated = false;
         intentionalClose = true;
         stopTimers();
+        abortAllActiveCommands(msg.error || "Authentication failed");
         chrome.alarms.clear("ag-reconnect").catch(() => {});
         setStatus("auth_error", msg.error || "Invalid secret token.");
         return;
       }
 
+      if (msg.type === "cancel" && typeof msg.id === "string") {
+        const ctrl = activeCommands.get(msg.id);
+        if (ctrl) {
+          ctrl.abort(new Error(msg.reason || "Cancelled by relay"));
+        }
+        return;
+      }
+
       if (msg.type === "cmd" && typeof msg.id === "string") {
         const started = Date.now();
+        const ctrl = new AbortController();
+        activeCommands.set(msg.id, ctrl);
+        const params = msg.params || {};
         let response;
         try {
-          const data = await dispatchAction(msg.action, msg.params || {});
+          const lockKey = await resolveLockKey(msg.action, params);
+          const run = () => dispatchAction(msg.action, params, ctrl.signal);
+          const data = lockKey ? await withTabLock(lockKey, ctrl.signal, run) : await run();
           response = { type: "res", id: msg.id, ok: true, data };
           appendLog({
             action: msg.action,
-            target: summarizeTarget(msg.params || {}, data),
+            target: summarizeTarget(params, data),
             ok: true,
             ms: Date.now() - started,
           }).catch(() => {});
@@ -485,15 +677,17 @@ async function connect({ force = false } = {}) {
           response = { type: "res", id: msg.id, ok: false, error: errMsg };
           appendLog({
             action: msg.action,
-            target: summarizeTarget(msg.params || {}),
+            target: summarizeTarget(params),
             ok: false,
             ms: Date.now() - started,
             error: errMsg,
           }).catch(() => {});
+        } finally {
+          activeCommands.delete(msg.id);
         }
 
-        if (ws === socket && socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify(response));
+        if (!ctrl.signal.aborted) {
+          sendSafeResponse(socket, msg.action, response);
         }
       }
     });
@@ -506,6 +700,7 @@ async function connect({ force = false } = {}) {
       authSentAt = 0;
       lastPingSentAt = 0;
       stopTimers();
+      abortAllActiveCommands(event.reason || "WebSocket closed");
       lastPongAt = 0;
       if (event.code === 4001) {
         intentionalClose = true;
@@ -611,6 +806,7 @@ function prepareTabLoadWaiter(
     previousUrl = "",
     targetUrl = "",
     startGraceMs = 1500,
+    signal = undefined,
   } = {}
 ) {
   let done = false;
@@ -623,6 +819,17 @@ function prepareTabLoadWaiter(
 
   const sameDoc = expectStart && isSameDocumentUrl(previousUrl, targetUrl);
 
+  const onAbort = () => {
+    if (done) return;
+    done = true;
+    cleanup();
+    const err =
+      signal?.reason instanceof Error
+        ? signal.reason
+        : new Error(String(signal?.reason || "Navigation cancelled"));
+    rejectFn(err);
+  };
+
   const cleanup = () => {
     if (mainTimer) {
       clearTimeout(mainTimer);
@@ -631,6 +838,9 @@ function prepareTabLoadWaiter(
     if (graceTimer) {
       clearTimeout(graceTimer);
       graceTimer = null;
+    }
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
     }
     chrome.tabs.onUpdated.removeListener(onUpdated);
     chrome.tabs.onRemoved.removeListener(onRemoved);
@@ -681,6 +891,9 @@ function prepareTabLoadWaiter(
   // Register listeners SYNCHRONOUSLY before caller invokes chrome.tabs.update()
   chrome.tabs.onUpdated.addListener(onUpdated);
   chrome.tabs.onRemoved.addListener(onRemoved);
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   const promise = new Promise((resolve, reject) => {
     resolveFn = resolve;
@@ -688,6 +901,10 @@ function prepareTabLoadWaiter(
   });
 
   const start = async () => {
+    if (signal?.aborted) {
+      onAbort();
+      return promise;
+    }
     if (done) return promise;
 
     mainTimer = setTimeout(() => {
@@ -752,12 +969,50 @@ function prepareTabLoadWaiter(
   return { start, cancel };
 }
 
-async function execInTab(tabId, func, args = []) {
-  const results = await chrome.scripting.executeScript({
+async function execInTab(tabId, func, args = [], { timeoutMs = 0, injectImmediately = false, signal = undefined } = {}) {
+  throwIfAborted(signal);
+  const details = {
     target: { tabId },
     func,
     args,
-  });
+    ...(injectImmediately ? { injectImmediately: true } : {}),
+  };
+  const runPromise = chrome.scripting.executeScript(details);
+
+  let results;
+  if (timeoutMs > 0 || signal) {
+    runPromise.catch(() => {});
+    let timer = null;
+    let onAbort = null;
+    try {
+      results = await Promise.race([
+        runPromise,
+        new Promise((_, reject) => {
+          if (timeoutMs > 0) {
+            timer = setTimeout(() => {
+              reject(new Error(`Timed out after ${timeoutMs}ms running script in tab ${tabId}.`));
+            }, timeoutMs);
+          }
+          if (signal) {
+            onAbort = () => {
+              reject(
+                signal.reason instanceof Error
+                  ? signal.reason
+                  : new Error(String(signal.reason || "Command cancelled"))
+              );
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  } else {
+    results = await runPromise;
+  }
+
   if (!results || results.length === 0) {
     throw new Error("Script execution returned no result (page may be restricted).");
   }
@@ -840,10 +1095,6 @@ if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated) {
 
 // --- Agent UX Helpers: Tab Grouping, Visual Cursor Overlay & Follow-Agent ---
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function getOverlayAccentColor(overrideColor) {
   const key = tabGroups.normalizeGroupColor(
     overrideColor || settings.defaultGroupColor,
@@ -886,8 +1137,9 @@ async function maybeFollowTab(tab) {
   }
 }
 
-async function showOverlayOnTab(tabId, payload = {}, { waitForGlide = false, tabActive = true } = {}) {
+async function showOverlayOnTab(tabId, payload = {}, { waitForGlide = false, tabActive = true, signal = undefined } = {}) {
   if (!settings.showAgentCursor || typeof tabId !== "number") return;
+  if (signal?.aborted) return;
   const configuredGlide = Math.min(Math.max(Number(settings.cursorGlideMs ?? 200) || 0, 0), 400);
   // Skip animation delay completely on background tabs where the user cannot see the glide
   const effectiveGlide = tabActive
@@ -897,23 +1149,24 @@ async function showOverlayOnTab(tabId, payload = {}, { waitForGlide = false, tab
     : 0;
   const accentColor = payload.accentColor || getOverlayAccentColor(payload.groupColor);
   const fullPayload = { ...payload, glideMs: effectiveGlide, accentColor };
+  const execOpts = { timeoutMs: OVERLAY_EXEC_TIMEOUT_MS, injectImmediately: true, signal };
 
   try {
     let res = null;
     if (await hasTrackedOverlay(tabId)) {
-      res = await execInTab(tabId, overlayDispatch, [fullPayload]);
+      res = await execInTab(tabId, overlayDispatch, [fullPayload], execOpts);
     }
     if (!res || res.needsBootstrap) {
-      res = await execInTab(tabId, overlayShowAction, [fullPayload]);
+      res = await execInTab(tabId, overlayShowAction, [fullPayload], execOpts);
     }
     if (res?.ok) {
       await trackOverlayTab(tabId);
     }
     if (waitForGlide && tabActive && effectiveGlide > 0) {
-      await sleep(effectiveGlide);
+      await sleep(effectiveGlide, signal);
     }
   } catch {
-    // Restricted pages (PDF viewer, chrome://, Web Store) cannot be scripted — skip silently
+    // Restricted pages (PDF viewer, chrome://, Web Store) or timed-out loading tabs — skip silently
   }
 }
 
@@ -922,7 +1175,7 @@ async function setOverlayHiddenOnTab(tabId, hidden, timeoutMs = 1500) {
   let timer = null;
   try {
     const res = await Promise.race([
-      execInTab(tabId, overlaySetHidden, [Boolean(hidden)]),
+      execInTab(tabId, overlaySetHidden, [Boolean(hidden)], { injectImmediately: true }),
       new Promise((resolve) => {
         timer = setTimeout(() => resolve({ ok: false, timedOut: true }), timeoutMs);
       }),
@@ -945,7 +1198,7 @@ async function clearOverlayOnTab(tabId, timeoutMs = 1500) {
       return false;
     }
     const res = await Promise.race([
-      execInTab(tabId, overlayClear, []),
+      execInTab(tabId, overlayClear, [], { injectImmediately: true }),
       new Promise((resolve) => {
         timer = setTimeout(() => resolve({ cleared: false, timedOut: true }), timeoutMs);
       }),
@@ -978,6 +1231,9 @@ async function clearOverlayAllTabs() {
 // --- Binary / Blob chunk upload helpers ---
 
 function base64ToBytes(b64) {
+  if (typeof Uint8Array.fromBase64 === "function") {
+    return Uint8Array.fromBase64(b64);
+  }
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -999,9 +1255,36 @@ function guessFilename(url, contentType) {
   }
 }
 
-async function uploadSingleChunk(relayUrl, room, blobId, index, totalChunks, slice, mimeType, filename) {
+function makeTimeoutSignal(timeoutMs, parentSignal) {
+  const timeoutSignal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(timeoutMs)
+      : null;
+
+  if (parentSignal && timeoutSignal && typeof AbortSignal.any === "function") {
+    return AbortSignal.any([parentSignal, timeoutSignal]);
+  }
+  return parentSignal || timeoutSignal || undefined;
+}
+
+function isRetryableHttpStatus(status) {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function uploadSingleChunk(
+  relayUrl,
+  room,
+  blobId,
+  index,
+  totalChunks,
+  slice,
+  mimeType,
+  filename,
+  parentSignal
+) {
   let lastErr = null;
   for (let attempt = 0; attempt < 3; attempt++) {
+    throwIfAborted(parentSignal);
     try {
       const res = await fetch(`${relayUrl}/api/blob/${blobId}/chunk?room=${room}`, {
         method: "POST",
@@ -1014,44 +1297,98 @@ async function uploadSingleChunk(relayUrl, room, blobId, index, totalChunks, sli
           "X-Blob-Filename": encodeURIComponent(filename),
         },
         body: slice,
+        signal: makeTimeoutSignal(CHUNK_UPLOAD_TIMEOUT_MS, parentSignal),
       });
       if (!res.ok) {
-        throw new Error(`Chunk ${index + 1}/${totalChunks} failed: HTTP ${res.status}`);
+        const err = new Error(`Chunk ${index + 1}/${totalChunks} failed: HTTP ${res.status}`);
+        err.httpStatus = res.status;
+        if (!isRetryableHttpStatus(res.status)) {
+          err.nonRetryable = true;
+          throw err;
+        }
+        throw err;
       }
       return;
     } catch (err) {
       lastErr = err;
-      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      if (parentSignal?.aborted || err?.nonRetryable) {
+        throw err;
+      }
+      if (attempt < 2) {
+        await sleep(400 * (attempt + 1), parentSignal);
+      }
     }
   }
   throw lastErr;
 }
 
-async function uploadBlobBytes(bytes, mimeType, filename) {
+async function deleteBlobBestEffort(relayUrl, room, blobId) {
+  try {
+    await fetch(`${relayUrl}/api/blob/${encodeURIComponent(blobId)}?room=${room}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${settings.token}` },
+      signal: makeTimeoutSignal(4000),
+    });
+  } catch {
+    // Best-effort cleanup; DO 30-min alarm still guarantees purge
+  }
+}
+
+async function uploadBlobBytes(bytes, mimeType, filename, parentSignal) {
   const relayUrl = normalizeRelayUrl(settings.relayUrl);
   const room = encodeURIComponent(settings.room || "default");
   const blobId = crypto.randomUUID().replace(/-/g, "");
   const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_RAW_BYTES));
+  let chunk0Uploaded = false;
 
-  // Upload chunk 0 first so the blob metadata row is created cleanly before parallel workers run
-  const firstSlice = bytes.subarray(0, Math.min(CHUNK_RAW_BYTES, bytes.byteLength));
-  await uploadSingleChunk(relayUrl, room, blobId, 0, totalChunks, firstSlice, mimeType, filename);
-
-  if (totalChunks > 1) {
-    let nextIndex = 1;
-    const worker = async () => {
-      while (true) {
-        const i = nextIndex++;
-        if (i >= totalChunks) return;
-        const slice = bytes.subarray(i * CHUNK_RAW_BYTES, (i + 1) * CHUNK_RAW_BYTES);
-        await uploadSingleChunk(relayUrl, room, blobId, i, totalChunks, slice, mimeType, filename);
-      }
-    };
-    const workers = Array.from(
-      { length: Math.min(CHUNK_CONCURRENCY, totalChunks - 1) },
-      () => worker()
+  try {
+    // Upload chunk 0 first so the blob metadata row is created cleanly before parallel workers run
+    const firstSlice = bytes.subarray(0, Math.min(CHUNK_RAW_BYTES, bytes.byteLength));
+    await uploadSingleChunk(
+      relayUrl,
+      room,
+      blobId,
+      0,
+      totalChunks,
+      firstSlice,
+      mimeType,
+      filename,
+      parentSignal
     );
-    await Promise.all(workers);
+    chunk0Uploaded = true;
+
+    if (totalChunks > 1) {
+      let nextIndex = 1;
+      const worker = async () => {
+        while (true) {
+          throwIfAborted(parentSignal);
+          const i = nextIndex++;
+          if (i >= totalChunks) return;
+          const slice = bytes.subarray(i * CHUNK_RAW_BYTES, (i + 1) * CHUNK_RAW_BYTES);
+          await uploadSingleChunk(
+            relayUrl,
+            room,
+            blobId,
+            i,
+            totalChunks,
+            slice,
+            mimeType,
+            filename,
+            parentSignal
+          );
+        }
+      };
+      const workers = Array.from(
+        { length: Math.min(CHUNK_CONCURRENCY, totalChunks - 1) },
+        () => worker()
+      );
+      await Promise.all(workers);
+    }
+  } catch (err) {
+    if (chunk0Uploaded) {
+      await deleteBlobBestEffort(relayUrl, room, blobId);
+    }
+    throw err;
   }
 
   return {
@@ -1059,6 +1396,75 @@ async function uploadBlobBytes(bytes, mimeType, filename) {
     mimeType,
     filename,
     sizeBytes: bytes.byteLength,
+    totalChunks,
+  };
+}
+
+async function uploadBlobFromPage(tabId, handleId, sizeBytes, mimeType, filename, parentSignal) {
+  const relayUrl = normalizeRelayUrl(settings.relayUrl);
+  const room = encodeURIComponent(settings.room || "default");
+  const blobId = crypto.randomUUID().replace(/-/g, "");
+  const totalChunks = Math.max(1, Math.ceil(sizeBytes / CHUNK_RAW_BYTES));
+  let chunk0Uploaded = false;
+
+  const pullAndUpload = async (i) => {
+    throwIfAborted(parentSignal);
+    const offset = i * CHUNK_RAW_BYTES;
+    const len = Math.min(CHUNK_RAW_BYTES, sizeBytes - offset);
+    const chunkRes = await execInTab(tabId, pageReadBlobChunk, [handleId, offset, len], {
+      timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS,
+      injectImmediately: true,
+      signal: parentSignal,
+    });
+    if (!chunkRes?.ok) {
+      throw new Error(chunkRes?.error || `Failed to read blob chunk ${i + 1}/${totalChunks}`);
+    }
+    const bytes = base64ToBytes(chunkRes.base64);
+    await uploadSingleChunk(
+      relayUrl,
+      room,
+      blobId,
+      i,
+      totalChunks,
+      bytes,
+      mimeType,
+      filename,
+      parentSignal
+    );
+  };
+
+  try {
+    await pullAndUpload(0);
+    chunk0Uploaded = true;
+
+    if (totalChunks > 1) {
+      let nextIndex = 1;
+      const worker = async () => {
+        while (true) {
+          throwIfAborted(parentSignal);
+          const i = nextIndex++;
+          if (i >= totalChunks) return;
+          await pullAndUpload(i);
+        }
+      };
+      const workers = Array.from(
+        { length: Math.min(CHUNK_CONCURRENCY, totalChunks - 1) },
+        () => worker()
+      );
+      await Promise.all(workers);
+    }
+  } catch (err) {
+    if (chunk0Uploaded) {
+      await deleteBlobBestEffort(relayUrl, room, blobId);
+    }
+    throw err;
+  }
+
+  return {
+    blobId,
+    mimeType,
+    filename,
+    sizeBytes,
     totalChunks,
   };
 }
@@ -1076,9 +1482,61 @@ function extractViewerPdfUrl(tabUrl) {
   return tabUrl;
 }
 
+async function captureScreenshotBounded(tabId, { fullPage = false, format = "jpeg", quality = 75 } = {}, signal = undefined) {
+  const perAttemptMs = fullPage ? FULLPAGE_SCREENSHOT_TIMEOUT_MS : BG_SCREENSHOT_TIMEOUT_MS;
+  const maxAttempts = 2;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    throwIfAborted(signal);
+    let timer = null;
+    let onAbort = null;
+    try {
+      const shotPromise = cdp.captureScreenshot(tabId, { fullPage, format, quality });
+      shotPromise.catch(() => {});
+      return await Promise.race([
+        shotPromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(
+              `Screenshot attempt ${attempt}/${maxAttempts} timed out after ${perAttemptMs}ms.`
+            );
+            err.isShotTimeout = true;
+            reject(err);
+          }, perAttemptMs);
+          if (signal) {
+            onAbort = () => {
+              reject(
+                signal.reason instanceof Error
+                  ? signal.reason
+                  : new Error(String(signal.reason || "Command cancelled"))
+              );
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted || !err?.isShotTimeout) {
+        throw err;
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  throw new Error(
+    `Background screenshot timed out twice (${perAttemptMs}ms each) because Chromium/Brave throttled the hidden tab's compositor. Retry, activate the tab first, or use get_page_content. (${lastErr?.message || "timeout"})`
+  );
+}
+
 // --- Main Command Dispatcher ---
 
-async function dispatchAction(action, params) {
+async function dispatchAction(action, params, signal = undefined) {
+  throwIfAborted(signal);
+
   if (action === "get_status") {
     const active = await resolveTab().catch(() => null);
     let activeTab = null;
@@ -1173,7 +1631,10 @@ async function dispatchAction(action, params) {
         throw new Error("open_tab requires an http:// or https:// url.");
       }
       assertUrlAllowed(params.url);
-      const shouldActivate = settings.followAgent ? true : params.active !== false;
+      const shouldActivate =
+        typeof params.active === "boolean"
+          ? params.active
+          : Boolean(settings.followAgent);
       const tab = await chrome.tabs.create({
         url: params.url,
         active: shouldActivate,
@@ -1182,7 +1643,7 @@ async function dispatchAction(action, params) {
       const waiter =
         params.waitForLoad === false
           ? null
-          : prepareTabLoadWaiter(tab.id, { expectStart: false, targetUrl: params.url });
+          : prepareTabLoadWaiter(tab.id, { expectStart: false, targetUrl: params.url, signal });
       const groupResult = await maybeAutoGroupTab(tab, params);
       const finalTab = waiter ? await waiter.start() : tab;
       if (isTabBlocked(finalTab.url)) {
@@ -1196,7 +1657,7 @@ async function dispatchAction(action, params) {
           note: "Page redirected to a denylisted URL; further actions on this tab are blocked.",
         };
       }
-      if (params.waitForLoad !== false) {
+      if (params.waitForLoad !== false && finalTab.status !== "loading") {
         let host = "";
         try {
           host = new URL(finalTab.url).hostname;
@@ -1210,7 +1671,7 @@ async function dispatchAction(action, params) {
             label: `Antigravity · Opened ${shortLabel(host, "page")}`,
             groupColor: params.groupColor,
           },
-          { tabActive: Boolean(finalTab.active) }
+          { tabActive: Boolean(finalTab.active), signal }
         );
       }
       return {
@@ -1240,6 +1701,7 @@ async function dispatchAction(action, params) {
               expectStart: true,
               previousUrl: tab.url || "",
               targetUrl: params.url,
+              signal,
             });
 
       try {
@@ -1261,7 +1723,7 @@ async function dispatchAction(action, params) {
           note: "Page redirected to a denylisted URL; further actions on this tab are blocked.",
         };
       }
-      if (params.waitForLoad !== false) {
+      if (params.waitForLoad !== false && finalTab.status !== "loading") {
         let host = "";
         try {
           host = new URL(finalTab.url).hostname;
@@ -1275,7 +1737,7 @@ async function dispatchAction(action, params) {
             label: `Antigravity · Navigated to ${shortLabel(host, "page")}`,
             groupColor: params.groupColor,
           },
-          { tabActive: Boolean(finalTab.active) }
+          { tabActive: Boolean(finalTab.active), signal }
         );
       }
       return {
@@ -1358,22 +1820,42 @@ async function dispatchAction(action, params) {
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
-      await showOverlayOnTab(
-        tab.id,
-        {
-          kind: "badge",
-          label: "Antigravity · Inspecting page…",
-          groupColor: params.groupColor,
-        },
-        { tabActive: Boolean(tab.active) }
-      );
-      return execInTab(tab.id, pageSnapshot, [
-        {
-          maxTextChars: params.maxTextChars,
-          includeLinks: params.includeLinks,
-          includeInteractive: params.includeInteractive,
-        },
-      ]);
+      if (tab.status !== "loading") {
+        await showOverlayOnTab(
+          tab.id,
+          {
+            kind: "badge",
+            label: "Antigravity · Inspecting page…",
+            groupColor: params.groupColor,
+          },
+          { tabActive: Boolean(tab.active), signal }
+        );
+      }
+      try {
+        return await execInTab(
+          tab.id,
+          pageSnapshot,
+          [
+            {
+              maxTextChars: params.maxTextChars,
+              includeLinks: params.includeLinks,
+              includeInteractive: params.includeInteractive,
+            },
+          ],
+          {
+            timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS,
+            injectImmediately: tab.status === "loading",
+            signal,
+          }
+        );
+      } catch (err) {
+        if (tab.status === "loading" && /Timed out/i.test(String(err?.message || err))) {
+          throw new Error(
+            `Tab ${tab.id} is still loading and did not respond within ${SNAPSHOT_EXEC_TIMEOUT_MS}ms. Retry once loaded or navigate again.`
+          );
+        }
+        throw err;
+      }
     }
 
     case "screenshot": {
@@ -1393,28 +1875,27 @@ async function dispatchAction(action, params) {
         didHideOverlay = await setOverlayHiddenOnTab(tab.id, true);
       }
       try {
+        throwIfAborted(signal);
         if (params.fullPage) {
-          shot = await cdp.captureScreenshot(tab.id, { fullPage: true, format, quality });
-        } else {
+          shot = await captureScreenshotBounded(tab.id, { fullPage: true, format, quality }, signal);
+        } else if (tab.active) {
           // Fast path via captureVisibleTab if tab is active (no debugger banner needed)
-          if (tab.active) {
-            try {
-              const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-                format,
-                ...(format === "jpeg" ? { quality } : {}),
-              });
-              const b64 = dataUrl.split(",")[1] || "";
-              shot = {
-                data: b64,
-                mimeType: format === "png" ? "image/png" : "image/jpeg",
-                fullPage: false,
-              };
-            } catch {
-              shot = await cdp.captureScreenshot(tab.id, { fullPage: false, format, quality });
-            }
-          } else {
-            shot = await cdp.captureScreenshot(tab.id, { fullPage: false, format, quality });
+          try {
+            const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+              format,
+              ...(format === "jpeg" ? { quality } : {}),
+            });
+            const b64 = dataUrl.split(",")[1] || "";
+            shot = {
+              data: b64,
+              mimeType: format === "png" ? "image/png" : "image/jpeg",
+              fullPage: false,
+            };
+          } catch {
+            shot = await captureScreenshotBounded(tab.id, { fullPage: false, format, quality }, signal);
           }
+        } else {
+          shot = await captureScreenshotBounded(tab.id, { fullPage: false, format, quality }, signal);
         }
       } finally {
         if (didHideOverlay) {
@@ -1427,7 +1908,8 @@ async function dispatchAction(action, params) {
         const uploaded = await uploadBlobBytes(
           bytes,
           shot.mimeType,
-          `screenshot.${format === "png" ? "png" : "jpg"}`
+          `screenshot.${format === "png" ? "png" : "jpg"}`,
+          signal
         );
         return {
           ...uploaded,
@@ -1456,9 +1938,12 @@ async function dispatchAction(action, params) {
       let targetMeta = null;
 
       if (typeof x !== "number" || typeof y !== "number") {
-        targetMeta = await execInTab(tab.id, pageResolveTarget, [
-          { ref: params.ref, selector: params.selector, text: params.text },
-        ]);
+        targetMeta = await execInTab(
+          tab.id,
+          pageResolveTarget,
+          [{ ref: params.ref, selector: params.selector, text: params.text }],
+          { timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS, signal }
+        );
         if (!targetMeta?.found) {
           throw new Error(targetMeta?.error || "Click target not found.");
         }
@@ -1482,9 +1967,10 @@ async function dispatchAction(action, params) {
           clickCount: params.clickCount || 1,
           groupColor: params.groupColor,
         },
-        { waitForGlide: true, tabActive: Boolean(tab.active) }
+        { waitForGlide: true, tabActive: Boolean(tab.active), signal }
       );
 
+      throwIfAborted(signal);
       await cdp.clickAt(tab.id, x, y, params.button || "left", params.clickCount || 1);
       return { clicked: true, x, y, target: targetMeta, url: tab.url };
     }
@@ -1497,9 +1983,12 @@ async function dispatchAction(action, params) {
       let targetMeta = null;
       const tabActive = Boolean(tab.active);
       if (params.ref || params.selector) {
-        targetMeta = await execInTab(tab.id, pageResolveTarget, [
-          { ref: params.ref, selector: params.selector, focus: false, selectAll: false },
-        ]);
+        targetMeta = await execInTab(
+          tab.id,
+          pageResolveTarget,
+          [{ ref: params.ref, selector: params.selector }],
+          { timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS, signal }
+        );
         if (!targetMeta?.found) {
           throw new Error(targetMeta?.error || "Type target not found.");
         }
@@ -1514,8 +2003,9 @@ async function dispatchAction(action, params) {
             rect: targetMeta.rect || null,
             groupColor: params.groupColor,
           },
-          { waitForGlide: true, tabActive }
+          { waitForGlide: true, tabActive, signal }
         );
+        throwIfAborted(signal);
         await cdp.clickAt(tab.id, targetMeta.x, targetMeta.y, "left", 1);
       } else {
         await showOverlayOnTab(
@@ -1525,16 +2015,53 @@ async function dispatchAction(action, params) {
             label: "Antigravity · Typing text…",
             groupColor: params.groupColor,
           },
-          { tabActive }
+          { tabActive, signal }
         );
       }
 
       if (params.clear) {
-        const isMac = (navigator.platform || "").toLowerCase().includes("mac");
-        await cdp.pressKey(tab.id, isMac ? "Meta+a" : "Control+a");
-        await cdp.pressKey(tab.id, "Backspace");
+        let safeToClear = true;
+        if (params.ref || params.selector) {
+          await sleep(20, signal);
+          const checkEditable = () => {
+            const ae = document.activeElement;
+            if (!ae) return false;
+            return Boolean(
+              ae.isContentEditable ||
+                ae.tagName === "INPUT" ||
+                ae.tagName === "TEXTAREA" ||
+                ae.tagName === "SELECT"
+            );
+          };
+          safeToClear = await execInTab(tab.id, checkEditable, [], {
+            timeoutMs: 3000,
+            injectImmediately: true,
+            signal,
+          }).catch(() => false);
+          if (!safeToClear) {
+            await execInTab(
+              tab.id,
+              pageResolveTarget,
+              [{ ref: params.ref, selector: params.selector, ensureFocus: true }],
+              { timeoutMs: 3000, injectImmediately: true, signal }
+            ).catch(() => {});
+            safeToClear = await execInTab(tab.id, checkEditable, [], {
+              timeoutMs: 3000,
+              injectImmediately: true,
+              signal,
+            }).catch(() => false);
+          }
+        }
+        if (safeToClear) {
+          const isMac = (navigator.userAgentData?.platform || navigator.platform || "")
+            .toLowerCase()
+            .includes("mac");
+          await cdp.pressKey(tab.id, isMac ? "Meta+a" : "Control+a");
+          await cdp.pressKey(tab.id, "Backspace");
+        }
       }
 
+      throwIfAborted(signal);
       await cdp.insertText(tab.id, String(params.text ?? ""));
       if (params.pressEnter) {
         await cdp.pressKey(tab.id, "Enter");
@@ -1555,8 +2082,9 @@ async function dispatchAction(action, params) {
           label: `Antigravity · Pressing ${shortLabel(params.key, "key")}`,
           groupColor: params.groupColor,
         },
-        { tabActive: Boolean(tab.active) }
+        { tabActive: Boolean(tab.active), signal }
       );
+      throwIfAborted(signal);
       await cdp.pressKey(tab.id, params.key);
       return { pressed: params.key };
     }
@@ -1566,9 +2094,12 @@ async function dispatchAction(action, params) {
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
-      const res = await execInTab(tab.id, pageSelectOption, [
-        { ref: params.ref, selector: params.selector, value: params.value },
-      ]);
+      const res = await execInTab(
+        tab.id,
+        pageSelectOption,
+        [{ ref: params.ref, selector: params.selector, value: params.value }],
+        { timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS, signal }
+      );
       if (!res?.ok) throw new Error(res?.error || "Failed to select option.");
       await showOverlayOnTab(
         tab.id,
@@ -1580,7 +2111,7 @@ async function dispatchAction(action, params) {
           rect: res.rect || null,
           groupColor: params.groupColor,
         },
-        { tabActive: Boolean(tab.active) }
+        { tabActive: Boolean(tab.active), signal }
       );
       return res;
     }
@@ -1599,9 +2130,12 @@ async function dispatchAction(action, params) {
           label: `Antigravity · Filling ${params.fields.length} form field${params.fields.length === 1 ? "" : "s"}…`,
           groupColor: params.groupColor,
         },
-        { tabActive }
+        { tabActive, signal }
       );
-      const results = await execInTab(tab.id, pageFillForm, [params.fields]);
+      const results = await execInTab(tab.id, pageFillForm, [params.fields], {
+        timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS,
+        signal,
+      });
       const lastRect = [...results].reverse().find((r) => r?.ok && r.rect)?.rect || null;
       if (lastRect) {
         await showOverlayOnTab(
@@ -1614,15 +2148,19 @@ async function dispatchAction(action, params) {
             rect: lastRect,
             groupColor: params.groupColor,
           },
-          { tabActive }
+          { tabActive, signal }
         );
       }
 
       let submitted = false;
       if (params.submitRef || params.submitSelector) {
-        const targetMeta = await execInTab(tab.id, pageResolveTarget, [
-          { ref: params.submitRef, selector: params.submitSelector },
-        ]);
+        throwIfAborted(signal);
+        const targetMeta = await execInTab(
+          tab.id,
+          pageResolveTarget,
+          [{ ref: params.submitRef, selector: params.submitSelector }],
+          { timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS, signal }
+        );
         if (!targetMeta?.found) {
           throw new Error(`Fields filled, but submit button not found: ${targetMeta?.error}`);
         }
@@ -1637,8 +2175,9 @@ async function dispatchAction(action, params) {
             rect: targetMeta.rect || null,
             groupColor: params.groupColor,
           },
-          { waitForGlide: true, tabActive }
+          { waitForGlide: true, tabActive, signal }
         );
+        throwIfAborted(signal);
         await cdp.clickAt(tab.id, targetMeta.x, targetMeta.y, "left", 1);
         submitted = true;
       }
@@ -1650,7 +2189,10 @@ async function dispatchAction(action, params) {
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
-      const res = await execInTab(tab.id, pageScroll, [params]);
+      const res = await execInTab(tab.id, pageScroll, [params], {
+        timeoutMs: SNAPSHOT_EXEC_TIMEOUT_MS,
+        signal,
+      });
       if (!res?.ok) throw new Error(res?.error || "Scroll failed.");
       const scrollDesc = params.ref || params.selector
         ? `to ${shortLabel(params.ref || params.selector, "target")}`
@@ -1669,7 +2211,7 @@ async function dispatchAction(action, params) {
             : {}),
           groupColor: params.groupColor,
         },
-        { tabActive: Boolean(tab.active) }
+        { tabActive: Boolean(tab.active), signal }
       );
       return res;
     }
@@ -1686,7 +2228,7 @@ async function dispatchAction(action, params) {
           label: `Antigravity · Waiting for ${shortLabel(params.text || params.selector || params.urlIncludes, "page")}…`,
           groupColor: params.groupColor,
         },
-        { tabActive: Boolean(tab.active) }
+        { tabActive: Boolean(tab.active), signal }
       );
       const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 15000, 500), 60000);
       const deadline = Date.now() + timeoutMs;
@@ -1704,6 +2246,7 @@ async function dispatchAction(action, params) {
       chrome.tabs.onUpdated.addListener(onWaitTabUpdated);
       try {
         while (Date.now() < deadline) {
+          throwIfAborted(signal);
           if (blockedError) throw blockedError;
           const current = await chrome.tabs.get(tab.id).catch(() => null);
           if (!current) {
@@ -1714,17 +2257,24 @@ async function dispatchAction(action, params) {
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
           const sliceMs = Math.min(3000, Math.max(200, remaining));
-          const check = await execInTab(tab.id, pageWaitForCondition, [
-            {
-              selector: params.selector,
-              text: params.text,
-              urlIncludes: params.urlIncludes,
-              sliceMs,
-            },
-          ]).catch(async () => {
-            await sleep(250);
+          const check = await execInTab(
+            tab.id,
+            pageWaitForCondition,
+            [
+              {
+                selector: params.selector,
+                text: params.text,
+                urlIncludes: params.urlIncludes,
+                sliceMs,
+              },
+            ],
+            { timeoutMs: sliceMs + 2000, injectImmediately: true, signal }
+          ).catch(async (err) => {
+            if (signal?.aborted) throw err;
+            await sleep(250, signal);
             return { matched: false, url: current.url };
           });
+          throwIfAborted(signal);
           if (blockedError) throw blockedError;
           if (check?.matched) {
             return { matched: true, ...check };
@@ -1737,11 +2287,18 @@ async function dispatchAction(action, params) {
     }
 
     case "fetch_pdf": {
-      const tab = await resolveTab(params.tabId);
-      await maybeAutoGroupTab(tab, params);
+      const needsTab =
+        typeof params.tabId === "number" ||
+        !params.url ||
+        String(params.url).startsWith("blob:");
+      const tab = needsTab ? await resolveTab(params.tabId) : null;
+      if (tab) {
+        assertUrlAllowed(tab.url, { allowPdfViewer: true });
+        await maybeAutoGroupTab(tab, params);
+      }
       const maxBytes = Math.min(Math.max(Number(params.maxBytes) || 26214400, 1024), 29 * 1024 * 1024);
 
-      let targetUrl = params.url || extractViewerPdfUrl(tab.url);
+      let targetUrl = params.url || (tab ? extractViewerPdfUrl(tab.url) : "");
       if (!targetUrl) {
         throw new Error("Could not determine PDF URL from this tab. Pass an explicit url parameter.");
       }
@@ -1753,33 +2310,46 @@ async function dispatchAction(action, params) {
 
       // If current page is an HTML wrapper containing an embedded PDF, discover it with the lightweight probe
       if (
+        tab &&
         !params.url &&
         !targetUrl.toLowerCase().includes(".pdf") &&
         /^https?:\/\//i.test(targetUrl)
       ) {
         assertUrlAllowed(targetUrl);
-        const embeds = await execInTab(tab.id, pageFindPdfEmbeds, []).catch(() => []);
+        const embeds = await execInTab(tab.id, pageFindPdfEmbeds, [], {
+          timeoutMs: 5000,
+          signal,
+        }).catch(() => []);
         if (Array.isArray(embeds) && embeds.length > 0) {
           targetUrl = embeds[0];
         }
       }
 
       if (targetUrl.startsWith("blob:")) {
+        if (!tab) throw new Error("blob: PDF requires an open browser tab context.");
         assertUrlAllowed(tab.url);
-        const res = await execInTab(tab.id, pageFetchBlobUrl, [targetUrl, maxBytes]);
-        if (!res?.ok) throw new Error(res?.error || "Failed to fetch blob PDF from page.");
-        const bytes = base64ToBytes(res.base64);
-        if (!hasPdfMagicBytes(bytes)) {
-          throw new Error(
-            `Fetched blob resource is not a valid PDF (missing %PDF header, Content-Type: ${res.mimeType || "unknown"}).`
+        const opened = await execInTab(tab.id, pageOpenBlobPdf, [targetUrl, maxBytes], {
+          timeoutMs: PDF_FETCH_TIMEOUT_MS,
+          injectImmediately: true,
+          signal,
+        });
+        if (!opened?.ok) throw new Error(opened?.error || "Failed to fetch blob PDF from page.");
+        try {
+          const uploaded = await uploadBlobFromPage(
+            tab.id,
+            opened.handleId,
+            opened.sizeBytes,
+            "application/pdf",
+            guessFilename(tab.url || "blob.pdf", "application/pdf"),
+            signal
           );
+          return { ...uploaded, sourceUrl: targetUrl, isPdf: true };
+        } finally {
+          await execInTab(tab.id, pageCloseBlob, [opened.handleId], {
+            timeoutMs: 3000,
+            injectImmediately: true,
+          }).catch(() => {});
         }
-        const uploaded = await uploadBlobBytes(
-          bytes,
-          "application/pdf",
-          guessFilename(tab.url || "blob.pdf", "application/pdf")
-        );
-        return { ...uploaded, sourceUrl: targetUrl, isPdf: true };
       }
 
       assertUrlAllowed(targetUrl);
@@ -1789,8 +2359,12 @@ async function dispatchAction(action, params) {
 
       let fetched;
       try {
-        fetched = await fetch(targetUrl, { credentials: "include" });
+        fetched = await fetch(targetUrl, {
+          credentials: "include",
+          signal: makeTimeoutSignal(PDF_FETCH_TIMEOUT_MS, signal),
+        });
       } catch (err) {
+        if (signal?.aborted) throw err;
         throw new Error(
           `Could not fetch PDF (${targetUrl}). If it's a local file:// PDF, remove file:// from the extension denylist and enable "Allow access to file URLs" in chrome://extensions -> Details. Error: ${err?.message || err}`
         );
@@ -1824,7 +2398,7 @@ async function dispatchAction(action, params) {
       }
 
       const filename = guessFilename(fetched.url || targetUrl, "application/pdf");
-      const uploaded = await uploadBlobBytes(bytes, "application/pdf", filename);
+      const uploaded = await uploadBlobBytes(bytes, "application/pdf", filename, signal);
 
       return {
         ...uploaded,
@@ -1946,13 +2520,35 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       case "test_health": {
         const url = normalizeRelayUrl(msg.relayUrl || settings.relayUrl);
+        if (!/^https?:\/\//i.test(url)) {
+          return {
+            ok: false,
+            status: 0,
+            error: "Relay URL must start with https:// (or http:// for localhost).",
+          };
+        }
         const token = String(msg.token ?? settings.token).trim();
         const room = encodeURIComponent(String(msg.room || settings.room || "default").trim() || "default");
-        const res = await fetch(`${url}/api/status?room=${room}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const body = await res.json().catch(() => ({}));
-        return { ok: res.ok, status: res.status, body };
+        try {
+          const res = await fetch(`${url}/api/status?room=${room}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: makeTimeoutSignal(HEALTH_TEST_TIMEOUT_MS),
+          });
+          const body = await res.json().catch(() => ({}));
+          return { ok: res.ok, status: res.status, body };
+        } catch (err) {
+          const isTimeout =
+            err?.name === "TimeoutError" ||
+            err?.name === "AbortError" ||
+            /timeout|aborted/i.test(String(err?.message || err));
+          return {
+            ok: false,
+            status: 0,
+            error: isTimeout
+              ? "Relay did not respond within 8 seconds."
+              : String(err?.message || err),
+          };
+        }
       }
 
       default:

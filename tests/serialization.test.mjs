@@ -16,6 +16,9 @@ const INJECTED_EXPORTS = [
   ["page-tools.js", "pageFindPdfEmbeds", pageTools.pageFindPdfEmbeds],
   ["page-tools.js", "pageWaitForCondition", pageTools.pageWaitForCondition],
   ["page-tools.js", "pageCheckWait", pageTools.pageCheckWait],
+  ["page-tools.js", "pageOpenBlobPdf", pageTools.pageOpenBlobPdf],
+  ["page-tools.js", "pageReadBlobChunk", pageTools.pageReadBlobChunk],
+  ["page-tools.js", "pageCloseBlob", pageTools.pageCloseBlob],
   ["page-tools.js", "pageFetchBlobUrl", pageTools.pageFetchBlobUrl],
 ];
 

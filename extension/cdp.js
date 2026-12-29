@@ -248,24 +248,51 @@ export async function insertText(tabId, text) {
   await sendCommand(tabId, "Input.insertText", { text: String(text) });
 }
 
-const KEY_DEFS = {
-  Enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
-  Tab: { key: "Tab", code: "Tab", keyCode: 9 },
-  Escape: { key: "Escape", code: "Escape", keyCode: 27 },
-  Esc: { key: "Escape", code: "Escape", keyCode: 27 },
-  Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
-  Delete: { key: "Delete", code: "Delete", keyCode: 46 },
-  Space: { key: " ", code: "Space", keyCode: 32, text: " " },
+const SPECIAL_KEYS = {
+  enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  return: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  esc: { key: "Escape", code: "Escape", keyCode: 27 },
+  backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+  delete: { key: "Delete", code: "Delete", keyCode: 46 },
+  del: { key: "Delete", code: "Delete", keyCode: 46 },
+  insert: { key: "Insert", code: "Insert", keyCode: 45 },
+  ins: { key: "Insert", code: "Insert", keyCode: 45 },
+  space: { key: " ", code: "Space", keyCode: 32, text: " " },
   " ": { key: " ", code: "Space", keyCode: 32, text: " " },
-  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
-  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
-  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
-  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
-  Home: { key: "Home", code: "Home", keyCode: 36 },
-  End: { key: "End", code: "End", keyCode: 35 },
-  PageUp: { key: "PageUp", code: "PageUp", keyCode: 33 },
-  PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  arrowup: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  up: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  arrowdown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  down: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  arrowleft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  left: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  arrowright: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  right: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  home: { key: "Home", code: "Home", keyCode: 36 },
+  end: { key: "End", code: "End", keyCode: 35 },
+  pageup: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  pagedown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  contextmenu: { key: "ContextMenu", code: "ContextMenu", keyCode: 93 },
+  clear: { key: "Clear", code: "NumLock", keyCode: 12 },
+  plus: { key: "+", code: "Equal", keyCode: 187, text: "+" },
+  "+": { key: "+", code: "Equal", keyCode: 187, text: "+" },
+  minus: { key: "-", code: "Minus", keyCode: 189, text: "-" },
+  "-": { key: "-", code: "Minus", keyCode: 189, text: "-" },
+  "=": { key: "=", code: "Equal", keyCode: 187, text: "=" },
+  "/": { key: "/", code: "Slash", keyCode: 191, text: "/" },
+  ".": { key: ".", code: "Period", keyCode: 190, text: "." },
+  ",": { key: ",", code: "Comma", keyCode: 188, text: "," },
+  ";": { key: ";", code: "Semicolon", keyCode: 186, text: ";" },
+  "'": { key: "'", code: "Quote", keyCode: 222, text: "'" },
+  "[": { key: "[", code: "BracketLeft", keyCode: 219, text: "[" },
+  "]": { key: "]", code: "BracketRight", keyCode: 221, text: "]" },
+  "\\": { key: "\\", code: "Backslash", keyCode: 220, text: "\\" },
+  "`": { key: "`", code: "Backquote", keyCode: 192, text: "`" },
 };
+for (let n = 1; n <= 12; n++) {
+  SPECIAL_KEYS[`f${n}`] = { key: `F${n}`, code: `F${n}`, keyCode: 111 + n };
+}
 
 const MOD_BITS = {
   alt: 1,
@@ -277,35 +304,92 @@ const MOD_BITS = {
   shift: 8,
 };
 
-export async function pressKey(tabId, combo) {
-  const parts = String(combo)
-    .split("+")
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length === 0) throw new Error("Empty key combo");
+export function parseKeyCombo(combo) {
+  const raw = String(combo ?? "");
+  if (!raw.trim() && raw !== " ") throw new Error("Empty key combo");
+  if (raw === " ") return { modifiers: 0, mainKeyRaw: " " };
 
-  let modifiers = 0;
-  const mainKeyRaw = parts[parts.length - 1];
-  for (let i = 0; i < parts.length - 1; i++) {
-    const bit = MOD_BITS[parts[i].toLowerCase()];
-    if (bit) modifiers |= bit;
+  const trimmed = raw.trim();
+  if (trimmed === "+") return { modifiers: 0, mainKeyRaw: "+" };
+
+  let mainKeyRaw = "";
+  let prefix = trimmed;
+
+  // Handle trailing literal "+" such as "Control++" or "Control+Shift++"
+  if (trimmed.endsWith("++")) {
+    mainKeyRaw = "+";
+    prefix = trimmed.slice(0, -2);
+  } else {
+    const parts = trimmed
+      .split("+")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length === 0) throw new Error("Empty key combo");
+    mainKeyRaw = parts.pop();
+    prefix = parts.join("+");
   }
 
-  let def = KEY_DEFS[mainKeyRaw];
-  if (!def && mainKeyRaw.length === 1) {
+  let modifiers = 0;
+  for (const mod of prefix
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean)) {
+    const bit = MOD_BITS[mod.toLowerCase()];
+    if (bit) modifiers |= bit;
+  }
+  return { modifiers, mainKeyRaw };
+}
+
+export function resolveKeyDescriptor(combo) {
+  const { modifiers, mainKeyRaw } = parseKeyCombo(combo);
+  const lower = mainKeyRaw.toLowerCase();
+  const hasCtrlAltMeta = Boolean(modifiers & (1 | 2 | 4));
+  const hasShift = Boolean(modifiers & 8);
+
+  const special = SPECIAL_KEYS[lower];
+  if (special) {
+    const text = hasCtrlAltMeta ? undefined : special.text;
+    return {
+      modifiers,
+      key: special.key,
+      code: special.code,
+      keyCode: special.keyCode,
+      text,
+      unmodifiedText: text,
+    };
+  }
+
+  if (mainKeyRaw.length === 1) {
     const upper = mainKeyRaw.toUpperCase();
     const isLetter = upper >= "A" && upper <= "Z";
     const isDigit = upper >= "0" && upper <= "9";
-    def = {
+    if (isLetter) {
+      const shifted = hasShift || mainKeyRaw === upper;
+      const effectiveKey = shifted ? upper : lower;
+      return {
+        modifiers,
+        key: effectiveKey,
+        code: `Key${upper}`,
+        keyCode: upper.charCodeAt(0),
+        text: hasCtrlAltMeta ? undefined : effectiveKey,
+        unmodifiedText: hasCtrlAltMeta ? undefined : lower,
+      };
+    }
+    return {
+      modifiers,
       key: mainKeyRaw,
-      code: isLetter ? `Key${upper}` : isDigit ? `Digit${upper}` : undefined,
+      code: isDigit ? `Digit${upper}` : undefined,
       keyCode: upper.charCodeAt(0),
-      text: modifiers & 6 ? undefined : mainKeyRaw,
+      text: hasCtrlAltMeta ? undefined : mainKeyRaw,
+      unmodifiedText: hasCtrlAltMeta ? undefined : mainKeyRaw,
     };
   }
-  if (!def) {
-    def = { key: mainKeyRaw, code: mainKeyRaw, keyCode: 0 };
-  }
+
+  return { modifiers, key: mainKeyRaw, code: mainKeyRaw, keyCode: 0 };
+}
+
+export async function pressKey(tabId, combo) {
+  const def = resolveKeyDescriptor(combo);
 
   await sendCommand(tabId, "Input.dispatchKeyEvent", {
     type: def.text ? "keyDown" : "rawKeyDown",
@@ -313,8 +397,10 @@ export async function pressKey(tabId, combo) {
     code: def.code,
     windowsVirtualKeyCode: def.keyCode,
     nativeVirtualKeyCode: def.keyCode,
-    modifiers,
-    ...(def.text ? { text: def.text, unmodifiedText: def.text } : {}),
+    modifiers: def.modifiers,
+    ...(def.text
+      ? { text: def.text, unmodifiedText: def.unmodifiedText ?? def.text }
+      : {}),
   });
 
   await sendCommand(tabId, "Input.dispatchKeyEvent", {
@@ -323,7 +409,7 @@ export async function pressKey(tabId, combo) {
     code: def.code,
     windowsVirtualKeyCode: def.keyCode,
     nativeVirtualKeyCode: def.keyCode,
-    modifiers,
+    modifiers: def.modifiers,
   });
 }
 
@@ -338,11 +424,12 @@ export async function captureScreenshot(tabId, { fullPage = false, format = "jpe
 
   if (fullPage) {
     const metrics = await sendCommand(tabId, "Page.getLayoutMetrics");
-    const width = Math.ceil(metrics?.contentSize?.width || 1280);
-    const rawHeight = Math.ceil(metrics?.contentSize?.height || 800);
+    const size = metrics?.cssContentSize || metrics?.contentSize || {};
+    const width = Math.ceil(size.width || 1280);
+    const rawHeight = Math.ceil(size.height || 800);
     const height = Math.min(Math.max(rawHeight, 200), 12000);
     params.captureBeyondViewport = true;
-    params.clip = { x: 0, y: 0, width: Math.min(width, 2560), height, scale: 1 };
+    params.clip = { x: 0, y: 0, width: Math.min(Math.max(width, 200), 2560), height, scale: 1 };
   }
 
   const res = await sendCommand(tabId, "Page.captureScreenshot", params);
@@ -353,13 +440,46 @@ export async function captureScreenshot(tabId, { fullPage = false, format = "jpe
   };
 }
 
+const LIKELY_BLOCK_RE =
+  /^\s*(return\b|const\b|let\b|var\b|for\b|while\b|if\b|try\b|switch\b|function\b|async\s+function\b)/;
+
+function isSyntaxErrorDetails(details) {
+  if (!details) return false;
+  const cls = String(details.exception?.className || "");
+  const desc = String(details.exception?.description || details.text || "");
+  return cls === "SyntaxError" || desc.includes("SyntaxError");
+}
+
 export async function evalInPage(tabId, code) {
-  const wrapped = `(async () => { ${code.includes("return ") ? code : `return (${code});`} })()`;
-  const res = await sendCommand(tabId, "Runtime.evaluate", {
-    expression: wrapped,
-    awaitPromise: true,
-    returnByValue: true,
-  });
+  const trimmed = String(code ?? "").trim();
+  if (!trimmed) return undefined;
+
+  const evalWrapped = (wrapped) =>
+    sendCommand(tabId, "Runtime.evaluate", {
+      expression: wrapped,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+
+  // Strip a single trailing semicolon on simple expressions so "document.title;" returns the title in 1 call
+  const noSemi = trimmed.replace(/;+$/, "");
+  const exprSource = !noSemi.includes(";") ? noSemi : trimmed;
+  const exprWrapped = `(async () => (\n${exprSource}\n))()`;
+  const bodyWrapped = `(async () => {\n${trimmed}\n})()`;
+
+  let res;
+  if (LIKELY_BLOCK_RE.test(trimmed)) {
+    res = await evalWrapped(bodyWrapped);
+    if (isSyntaxErrorDetails(res?.exceptionDetails)) {
+      res = await evalWrapped(exprWrapped);
+    }
+  } else {
+    res = await evalWrapped(exprWrapped);
+    if (isSyntaxErrorDetails(res?.exceptionDetails)) {
+      res = await evalWrapped(bodyWrapped);
+    }
+  }
+
   if (res?.exceptionDetails) {
     const text =
       res.exceptionDetails.exception?.description ||

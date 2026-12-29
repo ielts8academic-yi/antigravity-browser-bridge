@@ -23,17 +23,18 @@ Because **you** own the relay URL and secret token, it is **not tied to a single
   - Constant-time token verification (`RELAY_TOKEN`, plus optional separate `AGENT_TOKEN`)
   - Chunked PDF/screenshot storage in SQLite (auto-expires after 30 minutes via alarm — no R2 / no credit card needed)
   - Stateless **Streamable HTTP MCP server** at `/mcp` (20 tools) + REST API at `/api/*`
-- `extension/` — Zero-build-step Chrome/Brave **Manifest V3** extension (`v1.2.0`, zero new permissions since `v1.1.0`):
-  - Browse & tab management (`list_tabs`, `open_tab`, `navigate`, `activate_tab`, `close_tab`) with race-free navigation waiters
+- `extension/` — Zero-build-step Chrome/Brave **Manifest V3** extension (`v1.3.0`, zero new permissions since `v1.1.0`):
+  - Browse & tab management (`list_tabs`, `open_tab`, `navigate`, `activate_tab`, `close_tab`) with race-free navigation waiters, Follow-Agent-consistent focus defaults (`--active | --background`), and loading-tab safety bounds
   - **Smart Auto-Group (`tab-groups.js`):** Automatically groups agent tabs into a colored `Antigravity` tab group (skipping `antigravity.google.com`, pinned tabs, and your own manual groups), plus optional task group names and explicit `group_tabs` / `ungroup_tabs`
   - **Visual Agent Cursor (`agent-overlay.js`):** Two-tier GPU-composited Shadow DOM pointer (~200 ms glide on active tabs, instant on background tabs), click ripple, element focus box, viewport glow + status pill (hidden-tab fast path for screenshots, scoped cleanup on `detach`), plus 1-click **Follow Agent** toggle (OFF by default)
   - Hardened URL guard (`url-guard.js`): unwraps `blob:` / `view-source:` / `filesystem:`, normalizes trailing DNS dots & default ports, linear-time glob matcher, and `WeakMap` rule cache
-  - Page inspection with single-pass Shadow DOM discovery, `WeakRef` element refs (`e1`, `e2`, ...), lightweight PDF embed probe, and `MutationObserver`-assisted `wait_for`
-  - Real mouse clicks, keyboard typing/shortcuts, dropdowns, batch form filling via `chrome.debugger` (with MV3 session hydration & self-heal)
-  - Visible & full-page screenshots (`captureVisibleTab` fast path + CDP full-page)
-  - Authenticated PDF fetching (including portals behind SSO/cookies, embedded PDFs, and `blob:` PDFs)
-  - Popup UI with Connect/Pause/Detach, Follow Agent & Ungroup quick strip, Relay/Agent/Safety/Activity/Share tabs
-- `tests/` — Zero-dependency Node.js 22 unit test suite (`node --test tests/*.test.mjs`) covering standalone `new Function` serialization, MV3 restarts, and all 8 `v1.2.0` P0 fixes.
+  - Page inspection with single-pass Shadow DOM discovery, `WeakRef` element refs (`e1`, `e2`, ...), lightweight PDF embed probe, `MutationObserver`-assisted `wait_for`, visible-only single-pass `--text` resolution, and hardened `fill_form`
+  - Real mouse clicks, full case-insensitive keyboard typing/shortcuts (`F1`–`F12`, `Shift`, literal `+`), dropdowns, batch form filling, HiDPI `cssContentSize` full-page screenshots, and MV3-CSP-safe `eval_js` via `chrome.debugger`
+  - Per-tab FIFO command mutex, end-to-end relay cancellation (`{ type: "cancel" }`), 900 KB UTF-8 WebSocket frame guard, evicted-socket filtering, and bounded background screenshot retries
+  - Visible & full-page screenshots (`captureVisibleTab` fast path + bounded CDP full-page; `750 KB` inline threshold)
+  - Authenticated PDF fetching (including portals behind SSO/cookies, embedded PDFs, chunked `blob:` PDFs with `%PDF` pre-check, O(1) SQLite chunk accounting, smart non-4xx retries, and isolated `--url` fetching)
+  - Dirty-safe popup UI with diffed `DocumentFragment` activity log, `withButtonBusy` click locks, Connect/Pause/Detach, Follow Agent & Ungroup quick strip, Relay/Agent/Safety/Activity/Share tabs
+- `tests/` — Zero-dependency Node.js 22 unit test suite (`node --test tests/*.test.mjs`) covering standalone `new Function` serialization, MV3 restarts, all 8 `v1.2.0` P0 fixes, all 8 `v1.3.0` P1 fixes, and live E2E regression guards.
 - `agent-kit/` — Portable multi-account tools:
   - `bridge-cli.mjs` — Zero-dependency Node.js 22 CLI (works with Antigravity **Network Secrets** or env vars)
   - `mcp-stdio.mjs` — Optional zero-dependency stdio MCP wrapper for local CLI/IDE use

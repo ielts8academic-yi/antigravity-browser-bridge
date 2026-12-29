@@ -64,6 +64,10 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
+  const maybe = bytes as Uint8Array & { toBase64?: () => string };
+  if (typeof maybe.toBase64 === "function") {
+    return maybe.toBase64();
+  }
   const chunkSize = 0x8000;
   const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -86,6 +90,8 @@ export class BridgeHub extends DurableObject<Env> {
   private pending = new Map<string, PendingCommand>();
   private authTimers = new WeakMap<WebSocket, ReturnType<typeof setTimeout>>();
   private consecutiveTimeouts = new WeakMap<WebSocket, number>();
+  private evictedSockets = new WeakSet<WebSocket>();
+  private lastPruneAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -104,6 +110,23 @@ export class BridgeHub extends DurableObject<Env> {
     }
   }
 
+  private isSocketOpen(ws: WebSocket): boolean {
+    if (this.evictedSockets.has(ws)) return false;
+    // readyState === 1 is OPEN; guard defensively for minimal test mocks
+    return typeof ws.readyState !== "number" || ws.readyState === 1;
+  }
+
+  private evictSocket(ws: WebSocket, code: number, closeReason: string, rejectReason: string): void {
+    this.evictedSockets.add(ws);
+    this.clearAuthTimer(ws);
+    this.rejectPendingForSocket(ws, rejectReason);
+    try {
+      ws.close(code, closeReason);
+    } catch {
+      // ignore
+    }
+  }
+
   private initSchema(): void {
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS blobs (
@@ -112,6 +135,7 @@ export class BridgeHub extends DurableObject<Env> {
         filename TEXT NOT NULL,
         total_chunks INTEGER NOT NULL,
         total_bytes INTEGER NOT NULL DEFAULT 0,
+        received_chunks INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
@@ -122,6 +146,11 @@ export class BridgeHub extends DurableObject<Env> {
         PRIMARY KEY (blob_id, chunk_index)
       );
     `);
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE blobs ADD COLUMN received_chunks INTEGER NOT NULL DEFAULT 0`);
+    } catch {
+      // Column already exists on upgraded Durable Objects
+    }
   }
 
   private getActiveExtensionSocket(): { ws: WebSocket; attachment: WsAttachment } | null {
@@ -130,10 +159,12 @@ export class BridgeHub extends DurableObject<Env> {
     const now = Date.now();
 
     for (const ws of sockets) {
+      if (!this.isSocketOpen(ws)) continue;
       const att = ws.deserializeAttachment() as WsAttachment | null;
       if (!att) continue;
       if (!att.authenticated) {
         if (now > att.authDeadline) {
+          this.evictedSockets.add(ws);
           this.clearAuthTimer(ws);
           try {
             ws.close(4001, "Auth timeout");
@@ -247,13 +278,12 @@ export class BridgeHub extends DurableObject<Env> {
           // fail fast (503) and a half-open extension cleanly reconnects.
           const current = this.getActiveExtensionSocket();
           if (!hadOtherPending && current && current.ws === probeSocket && msg.includes("Timed out")) {
-            this.clearAuthTimer(probeSocket);
-            this.rejectPendingForSocket(probeSocket, "Extension failed liveness probe; closing stale socket");
-            try {
-              probeSocket.close(4002, "Liveness probe timeout");
-            } catch {
-              // ignore
-            }
+            this.evictSocket(
+              probeSocket,
+              4002,
+              "Liveness probe timeout",
+              "Extension failed liveness probe; closing stale socket"
+            );
             base.connected = false;
             base.evictedStaleSocket = true;
           }
@@ -280,8 +310,10 @@ export class BridgeHub extends DurableObject<Env> {
         return jsonResponse(result, result.ok ? 200 : 502);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const status = msg.includes("No browser extension connected") ? 503 : 504;
-        return jsonResponse({ ok: false, error: msg }, status);
+        const isDisconnected =
+          msg.includes("No browser extension connected") ||
+          /after close|websocket.*closed|not open/i.test(msg);
+        return jsonResponse({ ok: false, error: msg }, isDisconnected ? 503 : 504);
       }
     }
 
@@ -312,9 +344,11 @@ export class BridgeHub extends DurableObject<Env> {
     const now = Date.now();
     let unauthCount = 0;
     for (const s of this.ctx.getWebSockets("ext")) {
+      if (!this.isSocketOpen(s)) continue;
       const att = s.deserializeAttachment() as WsAttachment | null;
       if (!att || !att.authenticated) {
         if (att && now > att.authDeadline) {
+          this.evictedSockets.add(s);
           this.clearAuthTimer(s);
           try {
             s.close(4001, "Auth timeout");
@@ -350,6 +384,7 @@ export class BridgeHub extends DurableObject<Env> {
       try {
         const current = server.deserializeAttachment() as WsAttachment | null;
         if (current && !current.authenticated) {
+          this.evictedSockets.add(server);
           server.close(4001, "Authentication timeout");
         }
       } catch {
@@ -363,6 +398,7 @@ export class BridgeHub extends DurableObject<Env> {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") {
+      this.evictedSockets.add(ws);
       this.clearAuthTimer(ws);
       ws.close(4003, "Text JSON frames required");
       return;
@@ -378,6 +414,7 @@ export class BridgeHub extends DurableObject<Env> {
 
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (!att) {
+      this.evictedSockets.add(ws);
       this.clearAuthTimer(ws);
       ws.close(4001, "Missing session state");
       return;
@@ -386,15 +423,18 @@ export class BridgeHub extends DurableObject<Env> {
     if (!att.authenticated) {
       this.clearAuthTimer(ws);
       if (Date.now() > att.authDeadline) {
+        this.evictedSockets.add(ws);
         ws.close(4001, "Authentication timeout");
         return;
       }
       if (msg.type !== "auth" || typeof msg.token !== "string" || !this.env.RELAY_TOKEN) {
+        this.evictedSockets.add(ws);
         ws.close(4001, "Authentication required");
         return;
       }
       const valid = await timingSafeEqualStr(msg.token, this.env.RELAY_TOKEN);
       if (!valid) {
+        this.evictedSockets.add(ws);
         ws.send(JSON.stringify({ type: "auth_error", error: "Invalid RELAY_TOKEN" }));
         ws.close(4001, "Invalid token");
         return;
@@ -405,13 +445,12 @@ export class BridgeHub extends DurableObject<Env> {
         if (other === ws) continue;
         const otherAtt = other.deserializeAttachment() as WsAttachment | null;
         if (otherAtt?.authenticated) {
-          this.clearAuthTimer(other);
-          this.rejectPendingForSocket(other, "Extension reconnected on a newer socket");
-          try {
-            other.close(4000, "Replaced by newer connection");
-          } catch {
-            // ignore
-          }
+          this.evictSocket(
+            other,
+            4000,
+            "Replaced by newer connection",
+            "Extension reconnected on a newer socket"
+          );
         }
       }
 
@@ -445,10 +484,10 @@ export class BridgeHub extends DurableObject<Env> {
     }
 
     if (msg.type === "res" && typeof msg.id === "string") {
-      this.consecutiveTimeouts.set(ws, 0);
       ws.serializeAttachment({ ...att, lastSeen: Date.now() });
       const pending = this.pending.get(msg.id);
-      if (!pending) return;
+      if (!pending) return; // Late response for timed-out/cancelled command must not reset consecutiveTimeouts
+      this.consecutiveTimeouts.set(ws, 0);
       clearTimeout(pending.timer);
       this.pending.delete(msg.id);
       pending.resolve({
@@ -460,11 +499,13 @@ export class BridgeHub extends DurableObject<Env> {
   }
 
   webSocketClose(ws: WebSocket): void {
+    this.evictedSockets.add(ws);
     this.clearAuthTimer(ws);
     this.rejectPendingForSocket(ws, "Extension WebSocket closed");
   }
 
   webSocketError(ws: WebSocket): void {
+    this.evictedSockets.add(ws);
     this.clearAuthTimer(ws);
     this.rejectPendingForSocket(ws, "Extension WebSocket error");
   }
@@ -485,18 +526,24 @@ export class BridgeHub extends DurableObject<Env> {
     return new Promise<ExtensionResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if (this.isSocketOpen(active.ws)) {
+          try {
+            active.ws.send(JSON.stringify({ type: "cancel", id, reason: "timeout" }));
+          } catch {
+            this.evictedSockets.add(active.ws);
+          }
+        }
         if (action !== "wait_for" && action !== "get_status") {
           const count = (this.consecutiveTimeouts.get(active.ws) || 0) + 1;
           this.consecutiveTimeouts.set(active.ws, count);
           const current = this.getActiveExtensionSocket();
           if (count >= 2 && current && current.ws === active.ws) {
-            this.clearAuthTimer(active.ws);
-            this.rejectPendingForSocket(active.ws, "Extension unresponsive after consecutive timeouts; closing stale socket");
-            try {
-              active.ws.close(4002, "Consecutive command timeouts");
-            } catch {
-              // ignore
-            }
+            this.evictSocket(
+              active.ws,
+              4002,
+              "Consecutive command timeouts",
+              "Extension unresponsive after consecutive timeouts; closing stale socket"
+            );
           }
         }
         reject(new Error(`Timed out after ${timeoutMs}ms waiting for browser action "${action}"`));
@@ -508,14 +555,13 @@ export class BridgeHub extends DurableObject<Env> {
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
+        this.evictedSockets.add(active.ws);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
   private async handleBlobChunk(blobId: string, request: Request): Promise<Response> {
-    this.pruneExpiredBlobs();
-
     const contentType = (request.headers.get("Content-Type") || "").toLowerCase();
     let index: number;
     let total: number;
@@ -579,12 +625,27 @@ export class BridgeHub extends DurableObject<Env> {
     }
 
     const now = Date.now();
+    if (index === 0 || now - this.lastPruneAt > 60_000) {
+      this.pruneExpiredBlobs();
+      this.lastPruneAt = now;
+    }
+
     const expiresAt = now + BLOB_TTL_MS;
     const existing = this.ctx.storage.sql
-      .exec(`SELECT id, total_bytes, total_chunks FROM blobs WHERE id = ?`, blobId)
-      .toArray()[0] as { id: string; total_bytes: number; total_chunks: number } | undefined;
+      .exec(`SELECT id, total_bytes, total_chunks, received_chunks FROM blobs WHERE id = ?`, blobId)
+      .toArray()[0] as
+      | { id: string; total_bytes: number; total_chunks: number; received_chunks: number }
+      | undefined;
+
+    let prevSz = 0;
+    let isNewChunk = true;
+    let baseTotalBytes = 0;
+    let baseReceivedChunks = 0;
 
     if (!existing) {
+      if (bytes.byteLength > MAX_BLOB_BYTES) {
+        return jsonResponse({ ok: false, error: `Blob exceeds ${MAX_BLOB_BYTES} bytes` }, 413);
+      }
       const mimeType =
         rawMimeType && rawMimeType.length <= 120
           ? rawMimeType.replace(/[\r\n]+/g, "").trim() || "application/octet-stream"
@@ -595,12 +656,11 @@ export class BridgeHub extends DurableObject<Env> {
           : "";
       const filename = cleanedName || "file.bin";
       this.ctx.storage.sql.exec(
-        `INSERT INTO blobs (id, mime_type, filename, total_chunks, total_bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO blobs (id, mime_type, filename, total_chunks, total_bytes, received_chunks, created_at, expires_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)`,
         blobId,
         mimeType,
         filename,
         total,
-        0,
         now,
         expiresAt
       );
@@ -609,16 +669,32 @@ export class BridgeHub extends DurableObject<Env> {
     } else {
       const prevChunk = this.ctx.storage.sql
         .exec(
-          `SELECT COALESCE(length(data), 0) AS sz FROM blob_chunks WHERE blob_id = ? AND chunk_index = ?`,
+          `SELECT length(data) AS sz FROM blob_chunks WHERE blob_id = ? AND chunk_index = ?`,
           blobId,
           index
         )
         .toArray()[0] as { sz: number } | undefined;
-      const projectedBytes = existing.total_bytes - (prevChunk?.sz ?? 0) + bytes.byteLength;
+      if (prevChunk) {
+        prevSz = prevChunk.sz;
+        isNewChunk = false;
+      }
+      baseTotalBytes = existing.total_bytes;
+      baseReceivedChunks = existing.received_chunks;
+      // Backfill received_chunks accurately if migrating an in-flight legacy blob row
+      if (baseReceivedChunks === 0 && baseTotalBytes > 0) {
+        const cnt = this.ctx.storage.sql
+          .exec(`SELECT COUNT(*) AS cnt FROM blob_chunks WHERE blob_id = ?`, blobId)
+          .toArray()[0] as { cnt: number };
+        baseReceivedChunks = cnt.cnt;
+      }
+      const projectedBytes = baseTotalBytes - prevSz + bytes.byteLength;
       if (projectedBytes > MAX_BLOB_BYTES) {
         return jsonResponse({ ok: false, error: `Blob exceeds ${MAX_BLOB_BYTES} bytes` }, 413);
       }
     }
+
+    const nextTotalBytes = baseTotalBytes - prevSz + bytes.byteLength;
+    const nextReceivedChunks = baseReceivedChunks + (isNewChunk ? 1 : 0);
 
     const exactBuffer =
       bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
@@ -632,29 +708,25 @@ export class BridgeHub extends DurableObject<Env> {
       exactBuffer
     );
 
-    const agg = this.ctx.storage.sql
-      .exec(
-        `SELECT COUNT(*) AS cnt, COALESCE(SUM(length(data)), 0) AS sz FROM blob_chunks WHERE blob_id = ?`,
-        blobId
-      )
-      .toArray()[0] as { cnt: number; sz: number };
-
     this.ctx.storage.sql.exec(
-      `UPDATE blobs SET total_bytes = ?, expires_at = ? WHERE id = ?`,
-      agg.sz,
+      `UPDATE blobs SET total_bytes = ?, received_chunks = ?, expires_at = ? WHERE id = ?`,
+      nextTotalBytes,
+      nextReceivedChunks,
       expiresAt,
       blobId
     );
 
-    await this.scheduleCleanupAlarm();
+    if (!existing) {
+      await this.scheduleCleanupAlarm();
+    }
 
     return jsonResponse({
       ok: true,
       blobId,
-      receivedChunks: agg.cnt,
+      receivedChunks: nextReceivedChunks,
       totalChunks: total,
-      totalBytes: agg.sz,
-      complete: agg.cnt === total,
+      totalBytes: nextTotalBytes,
+      complete: nextReceivedChunks === total,
     });
   }
 
