@@ -30,7 +30,7 @@ const TAB_GROUP_ID_NONE =
 // Map key: `${windowId}::${normalizedTitle}` -> groupId
 let groupKeyMap = new Map();
 let managedGroupIds = new Set();
-let sessionLoaded = false;
+let sessionLoadPromise = null;
 
 // Per-key mutex so concurrent open_tab calls do not race and create duplicate groups
 const keyLocks = new Map();
@@ -66,9 +66,9 @@ export function isProtectedGroupHost(url, extraHosts = PROTECTED_GROUP_HOSTS) {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\.+|\.+$/g, "");
     for (const h of extraHosts) {
-      const target = String(h || "").trim().toLowerCase();
+      const target = String(h || "").trim().toLowerCase().replace(/^\.+|\.+$/g, "");
       if (!target) continue;
       if (host === target || host.endsWith(`.${target}`)) {
         return true;
@@ -90,28 +90,34 @@ export function isTabGroupsSupported() {
   );
 }
 
-async function loadSessionState() {
-  if (sessionLoaded) return;
-  sessionLoaded = true;
-  try {
-    if (chrome.storage?.session) {
-      const data = await chrome.storage.session.get([SESSION_GROUPS_KEY, SESSION_MANAGED_IDS_KEY]);
-      const obj = data?.[SESSION_GROUPS_KEY];
-      if (obj && typeof obj === "object") {
-        for (const [k, v] of Object.entries(obj)) {
-          if (typeof v === "number") groupKeyMap.set(k, v);
+function ensureSessionLoaded() {
+  if (!sessionLoadPromise) {
+    sessionLoadPromise = (async () => {
+      try {
+        if (chrome.storage?.session) {
+          const data = await chrome.storage.session.get([
+            SESSION_GROUPS_KEY,
+            SESSION_MANAGED_IDS_KEY,
+          ]);
+          const obj = data?.[SESSION_GROUPS_KEY];
+          if (obj && typeof obj === "object") {
+            for (const [k, v] of Object.entries(obj)) {
+              if (typeof v === "number") groupKeyMap.set(k, v);
+            }
+          }
+          const ids = data?.[SESSION_MANAGED_IDS_KEY];
+          if (Array.isArray(ids)) {
+            for (const id of ids) {
+              if (typeof id === "number") managedGroupIds.add(id);
+            }
+          }
         }
+      } catch {
+        sessionLoadPromise = null; // allow retry on transient error
       }
-      const ids = data?.[SESSION_MANAGED_IDS_KEY];
-      if (Array.isArray(ids)) {
-        for (const id of ids) {
-          if (typeof id === "number") managedGroupIds.add(id);
-        }
-      }
-    }
-  } catch {
-    // ignore storage errors
+    })();
   }
+  return sessionLoadPromise;
 }
 
 async function persistSessionState() {
@@ -131,7 +137,8 @@ function makeGroupKey(windowId, title) {
   return `${windowId}::${String(title || DEFAULT_GROUP_TITLE).toLowerCase()}`;
 }
 
-function forgetGroupId(groupId) {
+async function forgetGroupId(groupId) {
+  await ensureSessionLoaded();
   let changed = false;
   if (managedGroupIds.delete(groupId)) changed = true;
   for (const [k, v] of groupKeyMap.entries()) {
@@ -141,14 +148,14 @@ function forgetGroupId(groupId) {
     }
   }
   if (changed) {
-    persistSessionState();
+    await persistSessionState();
   }
 }
 
 if (typeof chrome !== "undefined" && chrome.tabGroups?.onRemoved) {
   chrome.tabGroups.onRemoved.addListener((group) => {
     if (typeof group?.id === "number") {
-      forgetGroupId(group.id);
+      forgetGroupId(group.id).catch(() => {});
     }
   });
 }
@@ -163,12 +170,12 @@ async function verifyExistingGroup(groupId, expectedWindowId) {
     }
     return group;
   } catch {
-    forgetGroupId(groupId);
+    await forgetGroupId(groupId);
     return null;
   }
 }
 
-async function findReusableGroup(windowId, title) {
+async function findReusableGroup(windowId, title, defaultTitle = DEFAULT_GROUP_TITLE) {
   const key = makeGroupKey(windowId, title);
   const cachedId = groupKeyMap.get(key);
   if (typeof cachedId === "number") {
@@ -176,12 +183,15 @@ async function findReusableGroup(windowId, title) {
     if (verified) return verified;
   }
 
-  // Fallback: discover matching group in the same window after SW/session reset
+  // Fallback after session reset: only auto-adopt an unmanaged group if it matches
+  // the extension's default group title (e.g. "Antigravity"), or if already tracked in managedGroupIds.
   try {
     const groups = await chrome.tabGroups.query({ windowId });
     const wanted = title.toLowerCase();
+    const isDefaultName = wanted === String(defaultTitle || DEFAULT_GROUP_TITLE).trim().toLowerCase();
     for (const g of groups || []) {
-      if (String(g.title || "").trim().toLowerCase() === wanted) {
+      if (String(g.title || "").trim().toLowerCase() !== wanted) continue;
+      if (managedGroupIds.has(g.id) || isDefaultName) {
         groupKeyMap.set(key, g.id);
         managedGroupIds.add(g.id);
         await persistSessionState();
@@ -219,7 +229,8 @@ export function evaluateAutoGroupPolicy(tab, options = {}) {
   if (tab.pinned) {
     return { allowed: false, reason: "pinned_tab" };
   }
-  if (!force && isProtectedGroupHost(tab.url, protectedHosts)) {
+  const effectiveUrl = tab.url || tab.pendingUrl || "";
+  if (!force && isProtectedGroupHost(effectiveUrl, protectedHosts)) {
     return { allowed: false, reason: "protected_host" };
   }
   const hasGroup =
@@ -238,14 +249,17 @@ export async function ensureTabGrouped(tab, options = {}) {
   if (!isTabGroupsSupported()) {
     return { grouped: false, reason: "unsupported" };
   }
-  await loadSessionState();
+  await ensureSessionLoaded();
 
-  const policy = evaluateAutoGroupPolicy(tab, {
+  const policyOptions = {
     autoGroupEnabled: options.autoGroupEnabled !== false,
     force: Boolean(options.force),
     explicitGroupFlag: options.explicitGroupFlag,
     managedIds: managedGroupIds,
-  });
+    ...(options.protectedHosts ? { protectedHosts: options.protectedHosts } : {}),
+  };
+
+  const policy = evaluateAutoGroupPolicy(tab, policyOptions);
 
   if (!policy.allowed) {
     return {
@@ -255,10 +269,8 @@ export async function ensureTabGrouped(tab, options = {}) {
     };
   }
 
-  const title = normalizeGroupTitle(
-    options.title,
-    normalizeGroupTitle(options.defaultTitle, DEFAULT_GROUP_TITLE)
-  );
+  const resolvedDefaultTitle = normalizeGroupTitle(options.defaultTitle, DEFAULT_GROUP_TITLE);
+  const title = normalizeGroupTitle(options.title, resolvedDefaultTitle);
   const color = normalizeGroupColor(
     options.color,
     normalizeGroupColor(options.defaultColor, DEFAULT_GROUP_COLOR)
@@ -266,15 +278,45 @@ export async function ensureTabGrouped(tab, options = {}) {
   const windowId = tab.windowId;
   const key = makeGroupKey(windowId, title);
 
+  // Zero-IPC fast path when tab is already in the cached managed group for this key
+  if (
+    !options.color &&
+    !options.forceTitleUpdate &&
+    typeof tab.groupId === "number" &&
+    tab.groupId >= 0 &&
+    groupKeyMap.get(key) === tab.groupId &&
+    managedGroupIds.has(tab.groupId)
+  ) {
+    return {
+      grouped: true,
+      created: false,
+      cached: true,
+      groupId: tab.groupId,
+      title,
+      color,
+    };
+  }
+
   return withKeyLock(key, async () => {
     try {
-      // Refresh live tab state in case it was closed or moved while waiting
+      // Refresh live tab state in case it was closed, pinned, moved, or navigated while waiting
       const liveTab = await chrome.tabs.get(tab.id).catch(() => null);
-      if (!liveTab || liveTab.pinned) {
-        return { grouped: false, reason: liveTab ? "pinned_tab" : "tab_closed" };
+      if (!liveTab) {
+        return { grouped: false, reason: "tab_closed" };
+      }
+      const livePolicy = evaluateAutoGroupPolicy(liveTab, {
+        ...policyOptions,
+        managedIds: managedGroupIds,
+      });
+      if (!livePolicy.allowed) {
+        return {
+          grouped: false,
+          reason: livePolicy.reason,
+          ...(livePolicy.existingGroupId !== undefined ? { groupId: livePolicy.existingGroupId } : {}),
+        };
       }
 
-      const existing = await findReusableGroup(liveTab.windowId, title);
+      const existing = await findReusableGroup(liveTab.windowId, title, resolvedDefaultTitle);
       if (existing && liveTab.groupId === existing.id) {
         // Update color/title if explicitly overridden on this call
         if (options.color || options.forceTitleUpdate) {
@@ -345,7 +387,7 @@ export async function ensureTabGrouped(tab, options = {}) {
  */
 export async function listTabGroups() {
   if (!isTabGroupsSupported()) return [];
-  await loadSessionState();
+  await ensureSessionLoaded();
   try {
     const groups = await chrome.tabGroups.query({});
     const liveIds = new Set((groups || []).map((g) => g.id));
@@ -387,6 +429,7 @@ export async function listAgentGroups() {
  */
 export async function groupTabsExplicit({
   tabIds = [],
+  tabs: preloadedTabs = undefined,
   groupId = undefined,
   title = undefined,
   color = undefined,
@@ -397,18 +440,27 @@ export async function groupTabsExplicit({
   if (!isTabGroupsSupported()) {
     throw new Error("chrome.tabGroups API is not available in this browser.");
   }
-  await loadSessionState();
+  await ensureSessionLoaded();
 
   let targetGroupId = typeof groupId === "number" ? groupId : undefined;
+  let existingGroupMeta = null;
   const groupedTabIds = [];
 
   if (Array.isArray(tabIds) && tabIds.length > 0) {
+    const preloadedById = new Map();
+    if (Array.isArray(preloadedTabs)) {
+      for (const pt of preloadedTabs) {
+        if (pt && typeof pt.id === "number") preloadedById.set(pt.id, pt);
+      }
+    }
+    const validIds = tabIds.filter((id) => typeof id === "number");
+    const fetched = await Promise.all(
+      validIds.map((id) => preloadedById.get(id) || chrome.tabs.get(id))
+    );
     const tabs = [];
-    for (const id of tabIds) {
-      if (typeof id !== "number") continue;
-      const t = await chrome.tabs.get(id);
+    for (const t of fetched) {
       if (t.pinned) {
-        throw new Error(`Tab ${id} is pinned and cannot be added to a tab group.`);
+        throw new Error(`Tab ${t.id} is pinned and cannot be added to a tab group.`);
       }
       tabs.push(t);
     }
@@ -423,15 +475,19 @@ export async function groupTabsExplicit({
 
     const resolvedTitle = title !== undefined ? normalizeGroupTitle(title, defaultTitle) : undefined;
     if (targetGroupId === undefined && resolvedTitle) {
-      const existing = await findReusableGroup(windowId, resolvedTitle);
-      if (existing) targetGroupId = existing.id;
+      const existing = await findReusableGroup(windowId, resolvedTitle, defaultTitle);
+      if (existing) {
+        targetGroupId = existing.id;
+        existingGroupMeta = existing;
+      }
     }
 
     if (targetGroupId !== undefined) {
-      const verified = await verifyExistingGroup(targetGroupId, windowId);
+      const verified = existingGroupMeta || (await verifyExistingGroup(targetGroupId, windowId));
       if (!verified) {
         throw new Error(`Tab group ${targetGroupId} not found in window ${windowId}.`);
       }
+      existingGroupMeta = verified;
       targetGroupId = await chrome.tabs.group({
         tabIds: tabs.map((t) => t.id),
         groupId: verified.id,
@@ -458,16 +514,19 @@ export async function groupTabsExplicit({
     updatePatch.collapsed = collapsed;
   }
 
-  // Ensure brand-new group has at least default title & color
-  const currentGroup = await chrome.tabGroups.get(targetGroupId);
+  // Ensure brand-new group has at least default title & avoid redundant tabGroups.get calls
+  const currentGroup = existingGroupMeta || (await chrome.tabGroups.get(targetGroupId));
   if (!currentGroup.title && updatePatch.title === undefined) {
     updatePatch.title = normalizeGroupTitle(defaultTitle, DEFAULT_GROUP_TITLE);
   }
+  let updated = currentGroup;
   if (Object.keys(updatePatch).length > 0) {
-    await chrome.tabGroups.update(targetGroupId, updatePatch);
+    updated = (await chrome.tabGroups.update(targetGroupId, updatePatch)) || {
+      ...currentGroup,
+      ...updatePatch,
+    };
   }
 
-  const updated = await chrome.tabGroups.get(targetGroupId);
   managedGroupIds.add(updated.id);
   if (updated.title) {
     groupKeyMap.set(makeGroupKey(updated.windowId, updated.title), updated.id);
@@ -491,7 +550,7 @@ export async function ungroupTabsExplicit({ tabIds = [], agentOnly = true } = {}
   if (!isTabGroupsSupported()) {
     throw new Error("chrome.tabGroups API is not available in this browser.");
   }
-  await loadSessionState();
+  await ensureSessionLoaded();
 
   let idsToUngroup = [];
   if (Array.isArray(tabIds) && tabIds.length > 0) {

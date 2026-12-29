@@ -2,6 +2,7 @@ import * as cdp from "./cdp.js";
 import * as tabGroups from "./tab-groups.js";
 import {
   overlayShowAction,
+  overlayDispatch,
   overlaySetHidden,
   overlayClear,
 } from "./agent-overlay.js";
@@ -17,7 +18,8 @@ import {
   pageSelectOption,
   pageFillForm,
   pageScroll,
-  pageCheckWait,
+  pageFindPdfEmbeds,
+  pageWaitForCondition,
   pageFetchBlobUrl,
 } from "./page-tools.js";
 
@@ -58,16 +60,31 @@ const CHUNK_CONCURRENCY = 3;
 const INLINE_SCREENSHOT_LIMIT = 400_000; // base64 chars before chunked blob upload
 const PING_INTERVAL_MS = 20_000;
 const PONG_STALE_MS = 55_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+const AUTH_TIMEOUT_MS = 10_000;
+const HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000; // 5 min sparse DO lastSeen refresh
+const LOG_PERSIST_DEBOUNCE_MS = 500;
+const SESSION_OVERLAY_TABS_KEY = "ag_overlay_tabs_v1";
 
 let settings = { ...DEFAULT_SETTINGS };
 let ws = null;
 let status = "disconnected"; // disconnected | connecting | connected | auth_error | paused | error
 let lastError = "";
 let pingTimer = null;
+let heartbeatTimer = null;
 let reconnectTimer = null;
+let connectTimer = null;
+let authTimer = null;
+let connectPromise = null;
+let wsAuthenticated = false;
+let connectingAt = 0;
+let authSentAt = 0;
+let lastPingSentAt = 0;
 let reconnectAttempt = 0;
 let intentionalClose = false;
 let lastPongAt = 0;
+let cachedBrowserName = null;
+let logPersistTimer = null;
 let initPromise = null;
 
 async function loadSettings() {
@@ -87,6 +104,14 @@ async function saveSettings(patch) {
   if ("autoDetachMinutes" in patch) {
     cdp.setAutoDetachMinutes(settings.autoDetachMinutes);
   }
+}
+
+function flushLogPersist() {
+  if (logPersistTimer) {
+    clearTimeout(logPersistTimer);
+    logPersistTimer = null;
+  }
+  return chrome.storage.local.set({ log: settings.log || [] }).catch(() => {});
 }
 
 function normalizeRelayUrl(raw) {
@@ -128,21 +153,22 @@ function broadcastState() {
   chrome.runtime
     .sendMessage({
       type: "state_update",
-      state: getPublicState(),
+      state: getPublicState({ includeToken: false }),
     })
     .catch(() => {
       // popup not open
     });
 }
 
-function getPublicState() {
+function getPublicState({ includeToken = true } = {}) {
+  const publicSettings = includeToken
+    ? { ...settings }
+    : (({ token: _t, ...rest }) => rest)(settings);
   return {
     status: settings.enabled && settings.paused && status === "connected" ? "paused" : status,
     rawStatus: status,
     lastError,
-    settings: {
-      ...settings,
-    },
+    settings: publicSettings,
   };
 }
 
@@ -155,23 +181,33 @@ async function appendLog(entry) {
     ms: entry.ms,
     error: entry.error ? String(entry.error).slice(0, 160) : undefined,
   };
-  const nextLog = [item, ...(settings.log || [])].slice(0, MAX_LOG_ENTRIES);
-  await saveSettings({ log: nextLog });
+  settings = {
+    ...settings,
+    log: [item, ...(settings.log || [])].slice(0, MAX_LOG_ENTRIES),
+  };
   broadcastState();
+  if (logPersistTimer) clearTimeout(logPersistTimer);
+  logPersistTimer = setTimeout(() => {
+    logPersistTimer = null;
+    chrome.storage.local.set({ log: settings.log || [] }).catch(() => {});
+  }, LOG_PERSIST_DEBOUNCE_MS);
 }
 
 async function detectBrowserName() {
+  if (cachedBrowserName) return cachedBrowserName;
   try {
     if (navigator.brave && (await navigator.brave.isBrave())) {
-      return "Brave";
+      cachedBrowserName = "Brave";
+      return cachedBrowserName;
     }
   } catch {
     // ignore
   }
   const ua = navigator.userAgent || "";
-  if (ua.includes("Edg/")) return "Edge";
-  if (ua.includes("Chrome/")) return "Chrome";
-  return "Chromium";
+  if (ua.includes("Edg/")) cachedBrowserName = "Edge";
+  else if (ua.includes("Chrome/")) cachedBrowserName = "Chrome";
+  else cachedBrowserName = "Chromium";
+  return cachedBrowserName;
 }
 
 function stopTimers() {
@@ -179,16 +215,75 @@ function stopTimers() {
     clearInterval(pingTimer);
     pingTimer = null;
   }
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (connectTimer) {
+    clearTimeout(connectTimer);
+    connectTimer = null;
+  }
+  if (authTimer) {
+    clearTimeout(authTimer);
+    authTimer = null;
+  }
+}
+
+function sendPingNow(socket) {
+  try {
+    lastPingSentAt = Date.now();
+    socket.send("ping");
+  } catch {
+    forceReconnect("WebSocket send failed — reconnecting...");
+  }
+}
+
+function startKeepaliveTimers(socket) {
+  if (pingTimer) clearInterval(pingTimer);
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+
+  // Send lightweight keepalive every 20s (answered at Cloudflare edge without waking DO)
+  // and detect half-open zombie connections after sleep or network changes.
+  pingTimer = setInterval(() => {
+    if (ws !== socket || !wsAuthenticated) {
+      stopTimers();
+      return;
+    }
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (Date.now() - lastPongAt > PONG_STALE_MS) {
+      forceReconnect("Keepalive timeout — reconnecting...");
+      return;
+    }
+    sendPingNow(socket);
+  }, PING_INTERVAL_MS);
+
+  // Sparse 5-min heartbeat keeps DO lastSeen fresh (<0.3% of free-tier daily quota)
+  heartbeatTimer = setInterval(() => {
+    if (ws !== socket || !wsAuthenticated || socket.readyState !== WebSocket.OPEN) return;
+    try {
+      socket.send(JSON.stringify({ type: "heartbeat" }));
+    } catch {
+      forceReconnect("Heartbeat send failed — reconnecting...");
+    }
+  }, HEARTBEAT_INTERVAL_MS);
 }
 
 function disconnect(reason = "") {
   intentionalClose = true;
+  wsAuthenticated = false;
+  connectingAt = 0;
+  authSentAt = 0;
+  lastPingSentAt = 0;
   stopTimers();
   lastPongAt = 0;
+  chrome.alarms.clear("ag-reconnect").catch(() => {});
+  if (logPersistTimer) {
+    flushLogPersist();
+  }
   if (ws) {
     try {
       ws.close(1000, "User disconnect");
@@ -201,6 +296,10 @@ function disconnect(reason = "") {
 }
 
 function forceReconnect(reason = "Connection stalled — reconnecting...") {
+  wsAuthenticated = false;
+  connectingAt = 0;
+  authSentAt = 0;
+  lastPingSentAt = 0;
   stopTimers();
   const dead = ws;
   ws = null;
@@ -221,15 +320,32 @@ function forceReconnect(reason = "Connection stalled — reconnecting...") {
 function scheduleReconnect() {
   if (!settings.enabled || intentionalClose) return;
   if (reconnectTimer) clearTimeout(reconnectTimer);
-  const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), 30000);
+  const base = Math.min(1000 * Math.pow(2, reconnectAttempt), 30000);
+  const jitter = Math.round(base * (0.8 + Math.random() * 0.4));
   reconnectAttempt++;
-  reconnectTimer = setTimeout(() => {
-    connect().catch(() => {});
-  }, delay);
+  if (jitter <= 15000) {
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect().catch(() => {});
+    }, jitter);
+  }
+  // Always backstop with an MV3 alarm so SW termination never strands reconnects
+  try {
+    chrome.alarms.create("ag-reconnect", {
+      delayInMinutes: Math.max(jitter / 60000, 0.5),
+    });
+  } catch {
+    // ignore
+  }
 }
 
-async function connect() {
+async function connect({ force = false } = {}) {
   await ensureInit();
+  if (connectPromise) {
+    if (!force) return connectPromise;
+    await connectPromise.catch(() => {});
+  }
+
   const relayUrl = normalizeRelayUrl(settings.relayUrl);
   if (!relayUrl || !settings.token) {
     setStatus("error", "Enter your Relay URL and Secret Token first.");
@@ -245,138 +361,177 @@ async function connect() {
     return;
   }
 
-  stopTimers();
-  setStatus("connecting");
-
-  let socket;
+  connectPromise = (async () => {
   try {
-    socket = new WebSocket(toWsUrl(relayUrl, settings.room));
-  } catch (err) {
-    setStatus("error", String(err?.message || err));
-    scheduleReconnect();
-    return;
-  }
-
-  ws = socket;
-  lastPongAt = Date.now();
-
-  socket.addEventListener("open", async () => {
-    if (ws !== socket) return;
-    lastPongAt = Date.now();
-    const browser = await detectBrowserName();
-    const manifest = chrome.runtime.getManifest();
-    socket.send(
-      JSON.stringify({
-        type: "auth",
-        token: settings.token,
-        browserInfo: {
-          browser,
-          extensionVersion: manifest.version,
-          userAgent: navigator.userAgent,
-          platform: navigator.platform || "",
-        },
-      })
-    );
-
-    // Send lightweight keepalive every 20s (answered at Cloudflare edge without waking DO)
-    // and detect half-open zombie connections after sleep or network changes.
-    pingTimer = setInterval(() => {
-      if (ws !== socket) {
-        stopTimers();
-        return;
-      }
-      if (socket.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - lastPongAt > PONG_STALE_MS) {
-        forceReconnect("Keepalive timeout — reconnecting...");
-        return;
-      }
-      try {
-        socket.send("ping");
-      } catch {
-        forceReconnect("WebSocket send failed — reconnecting...");
-      }
-    }, PING_INTERVAL_MS);
-  });
-
-  socket.addEventListener("message", async (event) => {
-    if (ws !== socket) return;
-    lastPongAt = Date.now();
-    if (event.data === "pong") return;
-
-    let msg;
-    try {
-      msg = JSON.parse(String(event.data));
-    } catch {
-      return;
-    }
-
-    if (msg.type === "auth_ok") {
-      reconnectAttempt = 0;
-      setStatus("connected");
-      return;
-    }
-
-    if (msg.type === "auth_error") {
-      intentionalClose = true;
-      stopTimers();
-      setStatus("auth_error", msg.error || "Invalid secret token.");
-      return;
-    }
-
-    if (msg.type === "cmd" && typeof msg.id === "string") {
-      const started = Date.now();
-      let response;
-      try {
-        const data = await dispatchAction(msg.action, msg.params || {});
-        response = { type: "res", id: msg.id, ok: true, data };
-        appendLog({
-          action: msg.action,
-          target: summarizeTarget(msg.params || {}, data),
-          ok: true,
-          ms: Date.now() - started,
-        }).catch(() => {});
-      } catch (err) {
-        const errMsg = String(err?.message || err);
-        response = { type: "res", id: msg.id, ok: false, error: errMsg };
-        appendLog({
-          action: msg.action,
-          target: summarizeTarget(msg.params || {}),
-          ok: false,
-          ms: Date.now() - started,
-          error: errMsg,
-        }).catch(() => {});
-      }
-
-      if (ws === socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify(response));
-      }
-    }
-  });
-
-  socket.addEventListener("close", (event) => {
-    if (ws !== socket) return;
-    ws = null;
     stopTimers();
-    lastPongAt = 0;
-    if (event.code === 4001) {
-      intentionalClose = true;
-      setStatus("auth_error", event.reason || "Authentication failed. Check your RELAY_TOKEN.");
+    wsAuthenticated = false;
+    connectingAt = 0;
+    authSentAt = 0;
+    lastPingSentAt = 0;
+    setStatus("connecting");
+
+    const browser = await detectBrowserName();
+    if (intentionalClose || !settings.enabled) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
-    if (!intentionalClose && settings.enabled) {
-      setStatus("disconnected", event.reason || "Connection lost — reconnecting...");
-      scheduleReconnect();
-    } else {
-      setStatus("disconnected");
-    }
-  });
 
-  socket.addEventListener("error", () => {
-    if (ws !== socket) return;
-    if (status !== "auth_error") {
-      setStatus("error", "WebSocket connection failed. Check Relay URL.");
+    let socket;
+    try {
+      socket = new WebSocket(toWsUrl(relayUrl, settings.room));
+    } catch (err) {
+      setStatus("error", String(err?.message || err));
+      scheduleReconnect();
+      return;
     }
-  });
+
+    ws = socket;
+    connectingAt = Date.now();
+    lastPongAt = connectingAt;
+    lastPingSentAt = 0;
+
+    connectTimer = setTimeout(() => {
+      if (ws === socket && socket.readyState === WebSocket.CONNECTING) {
+        forceReconnect("WebSocket handshake timed out — reconnecting...");
+      }
+    }, CONNECT_TIMEOUT_MS);
+
+    socket.addEventListener("open", () => {
+      if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      lastPongAt = Date.now();
+      authSentAt = Date.now();
+      const manifest = chrome.runtime.getManifest();
+      try {
+        socket.send(
+          JSON.stringify({
+            type: "auth",
+            token: settings.token,
+            browserInfo: {
+              browser,
+              extensionVersion: manifest.version,
+              userAgent: navigator.userAgent,
+              platform: navigator.userAgentData?.platform || navigator.platform || "",
+            },
+          })
+        );
+      } catch {
+        forceReconnect("Failed to send auth frame — reconnecting...");
+        return;
+      }
+
+      authTimer = setTimeout(() => {
+        if (ws === socket && !wsAuthenticated) {
+          forceReconnect("Relay auth timed out — reconnecting...");
+        }
+      }, AUTH_TIMEOUT_MS);
+    });
+
+    socket.addEventListener("message", async (event) => {
+      if (ws !== socket) return;
+      lastPongAt = Date.now();
+      if (event.data === "pong") return;
+
+      let msg;
+      try {
+        msg = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+
+      if (msg.type === "auth_ok") {
+        if (authTimer) {
+          clearTimeout(authTimer);
+          authTimer = null;
+        }
+        wsAuthenticated = true;
+        reconnectAttempt = 0;
+        chrome.alarms.clear("ag-reconnect").catch(() => {});
+        setStatus("connected");
+        startKeepaliveTimers(socket);
+        return;
+      }
+
+      if (msg.type === "auth_error") {
+        if (authTimer) {
+          clearTimeout(authTimer);
+          authTimer = null;
+        }
+        wsAuthenticated = false;
+        intentionalClose = true;
+        stopTimers();
+        chrome.alarms.clear("ag-reconnect").catch(() => {});
+        setStatus("auth_error", msg.error || "Invalid secret token.");
+        return;
+      }
+
+      if (msg.type === "cmd" && typeof msg.id === "string") {
+        const started = Date.now();
+        let response;
+        try {
+          const data = await dispatchAction(msg.action, msg.params || {});
+          response = { type: "res", id: msg.id, ok: true, data };
+          appendLog({
+            action: msg.action,
+            target: summarizeTarget(msg.params || {}, data),
+            ok: true,
+            ms: Date.now() - started,
+          }).catch(() => {});
+        } catch (err) {
+          const errMsg = String(err?.message || err);
+          response = { type: "res", id: msg.id, ok: false, error: errMsg };
+          appendLog({
+            action: msg.action,
+            target: summarizeTarget(msg.params || {}),
+            ok: false,
+            ms: Date.now() - started,
+            error: errMsg,
+          }).catch(() => {});
+        }
+
+        if (ws === socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify(response));
+        }
+      }
+    });
+
+    socket.addEventListener("close", (event) => {
+      if (ws !== socket) return;
+      ws = null;
+      wsAuthenticated = false;
+      connectingAt = 0;
+      authSentAt = 0;
+      lastPingSentAt = 0;
+      stopTimers();
+      lastPongAt = 0;
+      if (event.code === 4001) {
+        intentionalClose = true;
+        chrome.alarms.clear("ag-reconnect").catch(() => {});
+        setStatus("auth_error", event.reason || "Authentication failed. Check your RELAY_TOKEN.");
+        return;
+      }
+      if (!intentionalClose && settings.enabled) {
+        setStatus("disconnected", event.reason || "Connection lost — reconnecting...");
+        scheduleReconnect();
+      } else {
+        setStatus("disconnected");
+      }
+    });
+
+    socket.addEventListener("error", () => {
+      if (ws !== socket) return;
+      if (status !== "auth_error") {
+        setStatus("error", "WebSocket connection failed. Check Relay URL.");
+      }
+    });
+  } finally {
+    connectPromise = null;
+  }
+  })();
+  return connectPromise;
 }
 
 function summarizeTarget(params, data) {
@@ -426,27 +581,175 @@ async function resolveTab(tabId) {
   throw new Error("No active browser tab found.");
 }
 
-async function waitForTabComplete(tabId, timeoutMs = 20000) {
-  const tab = await chrome.tabs.get(tabId);
-  if (tab.status === "complete") return tab;
+function isSameDocumentUrl(prevUrl, nextUrl) {
+  if (!prevUrl || !nextUrl) return false;
+  try {
+    const a = new URL(prevUrl);
+    const b = new URL(nextUrl);
+    // Hash-only jump is same-document; identical URL triggers a full reload in Chrome.
+    return (
+      a.origin === b.origin &&
+      a.pathname === b.pathname &&
+      a.search === b.search &&
+      a.hash !== b.hash
+    );
+  } catch {
+    return false;
+  }
+}
 
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = async () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      resolve(await chrome.tabs.get(tabId).catch(() => tab));
-    };
-    const onUpdated = (updatedId, info) => {
-      if (updatedId === tabId && info.status === "complete") {
-        finish();
+/**
+ * Registers listeners BEFORE navigation begins (for `navigate`) or immediately after `tabs.create`
+ * (for `open_tab`), avoiding check-before-listen races, premature old-"complete" returns,
+ * and 20s hangs when a tab closes mid-load.
+ */
+function prepareTabLoadWaiter(
+  tabId,
+  {
+    timeoutMs = 20000,
+    expectStart = false,
+    previousUrl = "",
+    targetUrl = "",
+    startGraceMs = 1500,
+  } = {}
+) {
+  let done = false;
+  let sawLoading = false;
+  let sawUrlChange = false;
+  let resolveFn;
+  let rejectFn;
+  let mainTimer = null;
+  let graceTimer = null;
+
+  const sameDoc = expectStart && isSameDocumentUrl(previousUrl, targetUrl);
+
+  const cleanup = () => {
+    if (mainTimer) {
+      clearTimeout(mainTimer);
+      mainTimer = null;
+    }
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+  };
+
+  const finishWithLiveTab = async (fallbackTab = null) => {
+    if (done) return;
+    done = true;
+    cleanup();
+    const live = await chrome.tabs.get(tabId).catch(() => fallbackTab);
+    if (!live) {
+      rejectFn(new Error(`Tab ${tabId} closed during navigation.`));
+      return;
+    }
+    resolveFn(live);
+  };
+
+  const onUpdated = (updatedId, info, updatedTab) => {
+    if (done || updatedId !== tabId) return;
+    if (info.status === "loading") {
+      sawLoading = true;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
       }
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    chrome.tabs.onUpdated.addListener(onUpdated);
+    }
+    if (info.url && info.url !== previousUrl) {
+      sawUrlChange = true;
+    }
+    if (sameDoc && sawUrlChange) {
+      finishWithLiveTab(updatedTab);
+      return;
+    }
+    if (info.status === "complete") {
+      if (!expectStart || sawLoading || sawUrlChange) {
+        finishWithLiveTab(updatedTab);
+      }
+    }
+  };
+
+  const onRemoved = (removedId) => {
+    if (done || removedId !== tabId) return;
+    done = true;
+    cleanup();
+    rejectFn(new Error(`Tab ${tabId} was closed before navigation completed.`));
+  };
+
+  // Register listeners SYNCHRONOUSLY before caller invokes chrome.tabs.update()
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+
+  const promise = new Promise((resolve, reject) => {
+    resolveFn = resolve;
+    rejectFn = reject;
   });
+
+  const start = async () => {
+    if (done) return promise;
+
+    mainTimer = setTimeout(() => {
+      finishWithLiveTab(null);
+    }, timeoutMs);
+
+    if (sameDoc) {
+      graceTimer = setTimeout(() => finishWithLiveTab(null), 300);
+      return promise;
+    }
+
+    // Re-check current tab state AFTER listeners are already registered (closes missed-event window)
+    const live = await chrome.tabs.get(tabId).catch(() => null);
+    if (!live) {
+      if (!done) {
+        done = true;
+        cleanup();
+        rejectFn(new Error(`Tab ${tabId} was closed before navigation completed.`));
+      }
+      return promise;
+    }
+
+    if (live.status === "loading") {
+      sawLoading = true;
+    }
+    if (live.url && live.url !== previousUrl) {
+      sawUrlChange = true;
+    }
+
+    if (!expectStart) {
+      const isTransientBlank =
+        (!live.url || live.url === "about:blank") &&
+        targetUrl &&
+        !targetUrl.startsWith("about:");
+      if (live.status === "complete" && !isTransientBlank) {
+        finishWithLiveTab(live);
+      }
+    } else {
+      if (live.status === "complete" && sawUrlChange) {
+        finishWithLiveTab(live);
+      } else if (!sawLoading) {
+        // Fallback for 204 / download / cancelled nav that never enters "loading"
+        graceTimer = setTimeout(async () => {
+          if (done || sawLoading) return;
+          const current = await chrome.tabs.get(tabId).catch(() => null);
+          if (!current || current.status === "complete") {
+            finishWithLiveTab(current);
+          }
+        }, startGraceMs);
+      }
+    }
+
+    return promise;
+  };
+
+  const cancel = () => {
+    if (done) return;
+    done = true;
+    cleanup();
+  };
+
+  return { start, cancel };
 }
 
 async function execInTab(tabId, func, args = []) {
@@ -459,6 +762,80 @@ async function execInTab(tabId, func, args = []) {
     throw new Error("Script execution returned no result (page may be restricted).");
   }
   return results[0].result;
+}
+
+// --- Session-persisted Overlay Tab Registry (P0-5) ---
+
+const overlayTabs = new Set();
+let overlayTabsLoadPromise = null;
+
+function ensureOverlayTabsLoaded() {
+  if (!overlayTabsLoadPromise) {
+    overlayTabsLoadPromise = (async () => {
+      try {
+        if (chrome.storage?.session) {
+          const data = await chrome.storage.session.get(SESSION_OVERLAY_TABS_KEY);
+          const ids = Array.isArray(data?.[SESSION_OVERLAY_TABS_KEY])
+            ? data[SESSION_OVERLAY_TABS_KEY]
+            : [];
+          for (const id of ids) {
+            if (typeof id === "number") overlayTabs.add(id);
+          }
+        }
+      } catch {
+        overlayTabsLoadPromise = null;
+      }
+    })();
+  }
+  return overlayTabsLoadPromise;
+}
+
+async function persistOverlayTabs() {
+  try {
+    if (chrome.storage?.session) {
+      await chrome.storage.session.set({
+        [SESSION_OVERLAY_TABS_KEY]: Array.from(overlayTabs),
+      });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function hasTrackedOverlay(tabId) {
+  await ensureOverlayTabsLoaded();
+  return overlayTabs.has(tabId);
+}
+
+async function trackOverlayTab(tabId) {
+  if (typeof tabId !== "number") return;
+  await ensureOverlayTabsLoaded();
+  if (!overlayTabs.has(tabId)) {
+    overlayTabs.add(tabId);
+    await persistOverlayTabs();
+  }
+}
+
+async function untrackOverlayTab(tabId) {
+  if (typeof tabId !== "number") return;
+  await ensureOverlayTabsLoaded();
+  if (overlayTabs.delete(tabId)) {
+    await persistOverlayTabs();
+  }
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    untrackOverlayTab(tabId).catch(() => {});
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo?.status === "loading") {
+      untrackOverlayTab(tabId).catch(() => {});
+    }
+  });
 }
 
 // --- Agent UX Helpers: Tab Grouping, Visual Cursor Overlay & Follow-Agent ---
@@ -509,52 +886,91 @@ async function maybeFollowTab(tab) {
   }
 }
 
-async function showOverlayOnTab(tabId, payload = {}, { waitForGlide = false } = {}) {
+async function showOverlayOnTab(tabId, payload = {}, { waitForGlide = false, tabActive = true } = {}) {
   if (!settings.showAgentCursor || typeof tabId !== "number") return;
-  const glideMs = Math.min(Math.max(Number(settings.cursorGlideMs ?? 200) || 0, 0), 400);
+  const configuredGlide = Math.min(Math.max(Number(settings.cursorGlideMs ?? 200) || 0, 0), 400);
+  // Skip animation delay completely on background tabs where the user cannot see the glide
+  const effectiveGlide = tabActive
+    ? payload.glideMs !== undefined
+      ? payload.glideMs
+      : configuredGlide
+    : 0;
   const accentColor = payload.accentColor || getOverlayAccentColor(payload.groupColor);
+  const fullPayload = { ...payload, glideMs: effectiveGlide, accentColor };
+
   try {
-    await execInTab(tabId, overlayShowAction, [
-      {
-        ...payload,
-        glideMs: payload.glideMs !== undefined ? payload.glideMs : glideMs,
-        accentColor,
-      },
-    ]);
-    if (waitForGlide && glideMs > 0) {
-      await sleep(glideMs);
+    let res = null;
+    if (await hasTrackedOverlay(tabId)) {
+      res = await execInTab(tabId, overlayDispatch, [fullPayload]);
+    }
+    if (!res || res.needsBootstrap) {
+      res = await execInTab(tabId, overlayShowAction, [fullPayload]);
+    }
+    if (res?.ok) {
+      await trackOverlayTab(tabId);
+    }
+    if (waitForGlide && tabActive && effectiveGlide > 0) {
+      await sleep(effectiveGlide);
     }
   } catch {
     // Restricted pages (PDF viewer, chrome://, Web Store) cannot be scripted — skip silently
   }
 }
 
-async function setOverlayHiddenOnTab(tabId, hidden) {
-  if (typeof tabId !== "number") return;
+async function setOverlayHiddenOnTab(tabId, hidden, timeoutMs = 1500) {
+  if (typeof tabId !== "number") return false;
+  let timer = null;
   try {
-    await execInTab(tabId, overlaySetHidden, [Boolean(hidden)]);
+    const res = await Promise.race([
+      execInTab(tabId, overlaySetHidden, [Boolean(hidden)]),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ ok: false, timedOut: true }), timeoutMs);
+      }),
+    ]);
+    return Boolean(res?.existed);
   } catch {
-    // ignore
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
-async function clearOverlayOnTab(tabId) {
+async function clearOverlayOnTab(tabId, timeoutMs = 1500) {
   if (typeof tabId !== "number") return false;
+  let timer = null;
   try {
-    const res = await execInTab(tabId, overlayClear, []);
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || tab.discarded || !tab.url || !/^https?:\/\//i.test(tab.url) || isTabBlocked(tab.url)) {
+      await untrackOverlayTab(tabId);
+      return false;
+    }
+    const res = await Promise.race([
+      execInTab(tabId, overlayClear, []),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ cleared: false, timedOut: true }), timeoutMs);
+      }),
+    ]);
+    await untrackOverlayTab(tabId);
     return Boolean(res?.cleared);
   } catch {
+    await untrackOverlayTab(tabId);
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
 async function clearOverlayAllTabs() {
-  const tabs = await chrome.tabs.query({}).catch(() => []);
+  await ensureOverlayTabsLoaded();
+  const targetIds = Array.from(overlayTabs);
+  if (targetIds.length === 0) return 0;
+
+  const settled = await Promise.allSettled(
+    targetIds.map((id) => clearOverlayOnTab(id, 1500))
+  );
   let cleared = 0;
-  for (const t of tabs) {
-    if (!t.id || !t.url || !/^https?:\/\//i.test(t.url)) continue;
-    if (isTabBlocked(t.url)) continue;
-    if (await clearOverlayOnTab(t.id)) cleared++;
+  for (const r of settled) {
+    if (r.status === "fulfilled" && r.value) cleared++;
   }
   return cleared;
 }
@@ -700,7 +1116,9 @@ async function dispatchAction(action, params) {
   if (action === "detach_debugger") {
     if (typeof params.tabId === "number") {
       const detached = await cdp.detachTab(params.tabId);
-      await clearOverlayOnTab(params.tabId);
+      if (await hasTrackedOverlay(params.tabId)) {
+        await clearOverlayOnTab(params.tabId);
+      }
       return { detached: detached ? 1 : 0 };
     }
     const count = await cdp.detachAll();
@@ -710,7 +1128,9 @@ async function dispatchAction(action, params) {
 
   if (action === "clear_overlay") {
     if (typeof params.tabId === "number") {
-      const cleared = await clearOverlayOnTab(params.tabId);
+      const tab = await resolveTab(params.tabId);
+      assertUrlAllowed(tab.url);
+      const cleared = await clearOverlayOnTab(tab.id);
       return { cleared: cleared ? 1 : 0 };
     }
     const cleared = await clearOverlayAllTabs();
@@ -758,8 +1178,13 @@ async function dispatchAction(action, params) {
         url: params.url,
         active: shouldActivate,
       });
+      // Register waiter right after tabs.create and before maybeAutoGroupTab so we never miss "complete"
+      const waiter =
+        params.waitForLoad === false
+          ? null
+          : prepareTabLoadWaiter(tab.id, { expectStart: false, targetUrl: params.url });
       const groupResult = await maybeAutoGroupTab(tab, params);
-      const finalTab = params.waitForLoad === false ? tab : await waitForTabComplete(tab.id);
+      const finalTab = waiter ? await waiter.start() : tab;
       if (isTabBlocked(finalTab.url)) {
         return {
           id: finalTab.id,
@@ -778,11 +1203,15 @@ async function dispatchAction(action, params) {
         } catch {
           host = "page";
         }
-        await showOverlayOnTab(finalTab.id, {
-          kind: "navigate",
-          label: `Antigravity · Opened ${shortLabel(host, "page")}`,
-          groupColor: params.groupColor,
-        });
+        await showOverlayOnTab(
+          finalTab.id,
+          {
+            kind: "navigate",
+            label: `Antigravity · Opened ${shortLabel(host, "page")}`,
+            groupColor: params.groupColor,
+          },
+          { tabActive: Boolean(finalTab.active) }
+        );
       }
       return {
         id: finalTab.id,
@@ -801,12 +1230,26 @@ async function dispatchAction(action, params) {
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
-      const groupResult = await maybeAutoGroupTab(tab, params);
-      await chrome.tabs.update(tab.id, { url: params.url });
-      const finalTab =
+      // Evaluate auto-group policy against the destination URL (not the old URL)
+      const groupResult = await maybeAutoGroupTab({ ...tab, url: params.url }, params);
+
+      const waiter =
         params.waitForLoad === false
-          ? await chrome.tabs.get(tab.id)
-          : await waitForTabComplete(tab.id);
+          ? null
+          : prepareTabLoadWaiter(tab.id, {
+              expectStart: true,
+              previousUrl: tab.url || "",
+              targetUrl: params.url,
+            });
+
+      try {
+        await chrome.tabs.update(tab.id, { url: params.url });
+      } catch (err) {
+        waiter?.cancel();
+        throw err;
+      }
+
+      const finalTab = waiter ? await waiter.start() : await chrome.tabs.get(tab.id);
       if (isTabBlocked(finalTab.url)) {
         return {
           id: finalTab.id,
@@ -825,11 +1268,15 @@ async function dispatchAction(action, params) {
         } catch {
           host = "page";
         }
-        await showOverlayOnTab(finalTab.id, {
-          kind: "navigate",
-          label: `Antigravity · Navigated to ${shortLabel(host, "page")}`,
-          groupColor: params.groupColor,
-        });
+        await showOverlayOnTab(
+          finalTab.id,
+          {
+            kind: "navigate",
+            label: `Antigravity · Navigated to ${shortLabel(host, "page")}`,
+            groupColor: params.groupColor,
+          },
+          { tabActive: Boolean(finalTab.active) }
+        );
       }
       return {
         id: finalTab.id,
@@ -851,12 +1298,13 @@ async function dispatchAction(action, params) {
         const active = await resolveTab();
         tabIds = [active.id];
       }
-      for (const id of tabIds) {
-        const t = await chrome.tabs.get(id);
+      const fetchedTabs = await Promise.all(tabIds.map((id) => chrome.tabs.get(id)));
+      for (const t of fetchedTabs) {
         assertUrlAllowed(t.url);
       }
       return tabGroups.groupTabsExplicit({
         tabIds,
+        tabs: fetchedTabs,
         groupId: typeof params.groupId === "number" ? params.groupId : undefined,
         title: params.title ?? params.groupTitle,
         color: params.color ?? params.groupColor,
@@ -897,7 +1345,9 @@ async function dispatchAction(action, params) {
       }
       const tab = await resolveTab(params.tabId);
       assertUrlAllowed(tab.url);
-      await clearOverlayOnTab(params.tabId);
+      if (await hasTrackedOverlay(params.tabId)) {
+        await clearOverlayOnTab(params.tabId);
+      }
       await cdp.detachTab(params.tabId);
       await chrome.tabs.remove(params.tabId);
       return { closed: params.tabId };
@@ -908,11 +1358,15 @@ async function dispatchAction(action, params) {
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
-      await showOverlayOnTab(tab.id, {
-        kind: "badge",
-        label: "Antigravity · Inspecting page…",
-        groupColor: params.groupColor,
-      });
+      await showOverlayOnTab(
+        tab.id,
+        {
+          kind: "badge",
+          label: "Antigravity · Inspecting page…",
+          groupColor: params.groupColor,
+        },
+        { tabActive: Boolean(tab.active) }
+      );
       return execInTab(tab.id, pageSnapshot, [
         {
           maxTextChars: params.maxTextChars,
@@ -932,10 +1386,11 @@ async function dispatchAction(action, params) {
       const format = params.format === "png" ? "png" : "jpeg";
       const quality = Math.min(Math.max(Math.round(Number(params.quality) || 75), 20), 95);
       const hideOverlay = settings.hideOverlayInScreenshots !== false;
+      let didHideOverlay = false;
       let shot;
 
-      if (hideOverlay) {
-        await setOverlayHiddenOnTab(tab.id, true);
+      if (hideOverlay && (await hasTrackedOverlay(tab.id))) {
+        didHideOverlay = await setOverlayHiddenOnTab(tab.id, true);
       }
       try {
         if (params.fullPage) {
@@ -962,7 +1417,7 @@ async function dispatchAction(action, params) {
           }
         }
       } finally {
-        if (hideOverlay) {
+        if (didHideOverlay) {
           await setOverlayHiddenOnTab(tab.id, false);
         }
       }
@@ -1018,26 +1473,17 @@ async function dispatchAction(action, params) {
       await showOverlayOnTab(
         tab.id,
         {
-          kind: "move",
+          kind: "move_and_click",
           label: `Antigravity · Clicking "${clickLabel}"`,
           x,
           y,
           rect: targetMeta?.rect || null,
+          button: params.button || "left",
+          clickCount: params.clickCount || 1,
           groupColor: params.groupColor,
         },
-        { waitForGlide: true }
+        { waitForGlide: true, tabActive: Boolean(tab.active) }
       );
-      await showOverlayOnTab(tab.id, {
-        kind: "click",
-        label: `Antigravity · Clicked "${clickLabel}"`,
-        x,
-        y,
-        rect: targetMeta?.rect || null,
-        button: params.button || "left",
-        clickCount: params.clickCount || 1,
-        glideMs: 0,
-        groupColor: params.groupColor,
-      });
 
       await cdp.clickAt(tab.id, x, y, params.button || "left", params.clickCount || 1);
       return { clicked: true, x, y, target: targetMeta, url: tab.url };
@@ -1049,6 +1495,7 @@ async function dispatchAction(action, params) {
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
       let targetMeta = null;
+      const tabActive = Boolean(tab.active);
       if (params.ref || params.selector) {
         targetMeta = await execInTab(tab.id, pageResolveTarget, [
           { ref: params.ref, selector: params.selector, focus: false, selectAll: false },
@@ -1060,31 +1507,26 @@ async function dispatchAction(action, params) {
         await showOverlayOnTab(
           tab.id,
           {
-            kind: "move",
-            label: `Antigravity · Focusing "${fieldLabel}"`,
+            kind: "move_and_click",
+            label: `Antigravity · Typing into "${fieldLabel}"`,
             x: targetMeta.x,
             y: targetMeta.y,
             rect: targetMeta.rect || null,
             groupColor: params.groupColor,
           },
-          { waitForGlide: true }
+          { waitForGlide: true, tabActive }
         );
-        await showOverlayOnTab(tab.id, {
-          kind: "click",
-          label: `Antigravity · Typing into "${fieldLabel}"`,
-          x: targetMeta.x,
-          y: targetMeta.y,
-          rect: targetMeta.rect || null,
-          glideMs: 0,
-          groupColor: params.groupColor,
-        });
         await cdp.clickAt(tab.id, targetMeta.x, targetMeta.y, "left", 1);
       } else {
-        await showOverlayOnTab(tab.id, {
-          kind: "type",
-          label: "Antigravity · Typing text…",
-          groupColor: params.groupColor,
-        });
+        await showOverlayOnTab(
+          tab.id,
+          {
+            kind: "type",
+            label: "Antigravity · Typing text…",
+            groupColor: params.groupColor,
+          },
+          { tabActive }
+        );
       }
 
       if (params.clear) {
@@ -1106,11 +1548,15 @@ async function dispatchAction(action, params) {
       if (!params.key) throw new Error("press_key requires key.");
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
-      await showOverlayOnTab(tab.id, {
-        kind: "badge",
-        label: `Antigravity · Pressing ${shortLabel(params.key, "key")}`,
-        groupColor: params.groupColor,
-      });
+      await showOverlayOnTab(
+        tab.id,
+        {
+          kind: "badge",
+          label: `Antigravity · Pressing ${shortLabel(params.key, "key")}`,
+          groupColor: params.groupColor,
+        },
+        { tabActive: Boolean(tab.active) }
+      );
       await cdp.pressKey(tab.id, params.key);
       return { pressed: params.key };
     }
@@ -1124,14 +1570,18 @@ async function dispatchAction(action, params) {
         { ref: params.ref, selector: params.selector, value: params.value },
       ]);
       if (!res?.ok) throw new Error(res?.error || "Failed to select option.");
-      await showOverlayOnTab(tab.id, {
-        kind: "select",
-        label: `Antigravity · Selected "${shortLabel(res.selectedText || params.value, "option")}"`,
-        x: res.x,
-        y: res.y,
-        rect: res.rect || null,
-        groupColor: params.groupColor,
-      });
+      await showOverlayOnTab(
+        tab.id,
+        {
+          kind: "select",
+          label: `Antigravity · Selected "${shortLabel(res.selectedText || params.value, "option")}"`,
+          x: res.x,
+          y: res.y,
+          rect: res.rect || null,
+          groupColor: params.groupColor,
+        },
+        { tabActive: Boolean(tab.active) }
+      );
       return res;
     }
 
@@ -1141,22 +1591,31 @@ async function dispatchAction(action, params) {
       if (!Array.isArray(params.fields)) throw new Error("fill_form requires fields array.");
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
-      await showOverlayOnTab(tab.id, {
-        kind: "fill",
-        label: `Antigravity · Filling ${params.fields.length} form field${params.fields.length === 1 ? "" : "s"}…`,
-        groupColor: params.groupColor,
-      });
+      const tabActive = Boolean(tab.active);
+      await showOverlayOnTab(
+        tab.id,
+        {
+          kind: "fill",
+          label: `Antigravity · Filling ${params.fields.length} form field${params.fields.length === 1 ? "" : "s"}…`,
+          groupColor: params.groupColor,
+        },
+        { tabActive }
+      );
       const results = await execInTab(tab.id, pageFillForm, [params.fields]);
       const lastRect = [...results].reverse().find((r) => r?.ok && r.rect)?.rect || null;
       if (lastRect) {
-        await showOverlayOnTab(tab.id, {
-          kind: "fill",
-          label: `Antigravity · Filled ${results.filter((r) => r?.ok).length}/${results.length} fields`,
-          x: Math.round(lastRect.left + lastRect.width / 2),
-          y: Math.round(lastRect.top + lastRect.height / 2),
-          rect: lastRect,
-          groupColor: params.groupColor,
-        });
+        await showOverlayOnTab(
+          tab.id,
+          {
+            kind: "fill",
+            label: `Antigravity · Filled ${results.filter((r) => r?.ok).length}/${results.length} fields`,
+            x: Math.round(lastRect.left + lastRect.width / 2),
+            y: Math.round(lastRect.top + lastRect.height / 2),
+            rect: lastRect,
+            groupColor: params.groupColor,
+          },
+          { tabActive }
+        );
       }
 
       let submitted = false;
@@ -1171,24 +1630,15 @@ async function dispatchAction(action, params) {
         await showOverlayOnTab(
           tab.id,
           {
-            kind: "move",
+            kind: "move_and_click",
             label: `Antigravity · Submitting ("${subLabel}")`,
             x: targetMeta.x,
             y: targetMeta.y,
             rect: targetMeta.rect || null,
             groupColor: params.groupColor,
           },
-          { waitForGlide: true }
+          { waitForGlide: true, tabActive }
         );
-        await showOverlayOnTab(tab.id, {
-          kind: "click",
-          label: `Antigravity · Submitted ("${subLabel}")`,
-          x: targetMeta.x,
-          y: targetMeta.y,
-          rect: targetMeta.rect || null,
-          glideMs: 0,
-          groupColor: params.groupColor,
-        });
         await cdp.clickAt(tab.id, targetMeta.x, targetMeta.y, "left", 1);
         submitted = true;
       }
@@ -1205,18 +1655,22 @@ async function dispatchAction(action, params) {
       const scrollDesc = params.ref || params.selector
         ? `to ${shortLabel(params.ref || params.selector, "target")}`
         : params.direction || "down";
-      await showOverlayOnTab(tab.id, {
-        kind: "scroll",
-        label: `Antigravity · Scrolled ${scrollDesc}`,
-        ...(res.rect
-          ? {
-              x: Math.round(res.rect.left + res.rect.width / 2),
-              y: Math.round(res.rect.top + res.rect.height / 2),
-              rect: res.rect,
-            }
-          : {}),
-        groupColor: params.groupColor,
-      });
+      await showOverlayOnTab(
+        tab.id,
+        {
+          kind: "scroll",
+          label: `Antigravity · Scrolled ${scrollDesc}`,
+          ...(res.rect
+            ? {
+                x: Math.round(res.rect.left + res.rect.width / 2),
+                y: Math.round(res.rect.top + res.rect.height / 2),
+                rect: res.rect,
+              }
+            : {}),
+          groupColor: params.groupColor,
+        },
+        { tabActive: Boolean(tab.active) }
+      );
       return res;
     }
 
@@ -1225,29 +1679,59 @@ async function dispatchAction(action, params) {
       assertUrlAllowed(tab.url);
       await maybeFollowTab(tab);
       await maybeAutoGroupTab(tab, params);
-      await showOverlayOnTab(tab.id, {
-        kind: "wait",
-        label: `Antigravity · Waiting for ${shortLabel(params.text || params.selector || params.urlIncludes, "page")}…`,
-        groupColor: params.groupColor,
-      });
+      await showOverlayOnTab(
+        tab.id,
+        {
+          kind: "wait",
+          label: `Antigravity · Waiting for ${shortLabel(params.text || params.selector || params.urlIncludes, "page")}…`,
+          groupColor: params.groupColor,
+        },
+        { tabActive: Boolean(tab.active) }
+      );
       const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 15000, 500), 60000);
       const deadline = Date.now() + timeoutMs;
 
-      while (Date.now() < deadline) {
-        const current = await chrome.tabs.get(tab.id);
-        // Re-check denylist on every poll in case the tab redirected to a blocked domain
-        assertUrlAllowed(current.url);
-        const check = await execInTab(tab.id, pageCheckWait, [
-          {
-            selector: params.selector,
-            text: params.text,
-            urlIncludes: params.urlIncludes,
-          },
-        ]).catch(() => ({ matched: false, url: current.url }));
-        if (check?.matched) {
-          return { matched: true, ...check };
+      let blockedError = null;
+      const onWaitTabUpdated = (updatedId, changeInfo) => {
+        if (updatedId !== tab.id || !changeInfo?.url) return;
+        const blockedBy = findBlockingRule(changeInfo.url, settings.denylist);
+        if (blockedBy) {
+          blockedError = new Error(
+            `Blocked by extension denylist rule "${blockedBy}" for URL: ${changeInfo.url}`
+          );
         }
-        await new Promise((r) => setTimeout(r, 400));
+      };
+      chrome.tabs.onUpdated.addListener(onWaitTabUpdated);
+      try {
+        while (Date.now() < deadline) {
+          if (blockedError) throw blockedError;
+          const current = await chrome.tabs.get(tab.id).catch(() => null);
+          if (!current) {
+            throw new Error("Target tab was closed while waiting.");
+          }
+          // Re-check denylist before every slice in case the tab redirected to a blocked domain
+          assertUrlAllowed(current.url);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          const sliceMs = Math.min(3000, Math.max(200, remaining));
+          const check = await execInTab(tab.id, pageWaitForCondition, [
+            {
+              selector: params.selector,
+              text: params.text,
+              urlIncludes: params.urlIncludes,
+              sliceMs,
+            },
+          ]).catch(async () => {
+            await sleep(250);
+            return { matched: false, url: current.url };
+          });
+          if (blockedError) throw blockedError;
+          if (check?.matched) {
+            return { matched: true, ...check };
+          }
+        }
+      } finally {
+        chrome.tabs.onUpdated.removeListener(onWaitTabUpdated);
       }
       throw new Error(`Timed out after ${timeoutMs}ms waiting for condition.`);
     }
@@ -1267,18 +1751,16 @@ async function dispatchAction(action, params) {
         throw new Error("fetch_pdf only supports http://, https://, blob:, or explicitly allowed file:// PDF URLs.");
       }
 
-      // If current page is an HTML wrapper containing an embedded PDF, discover it automatically
+      // If current page is an HTML wrapper containing an embedded PDF, discover it with the lightweight probe
       if (
         !params.url &&
         !targetUrl.toLowerCase().includes(".pdf") &&
         /^https?:\/\//i.test(targetUrl)
       ) {
         assertUrlAllowed(targetUrl);
-        const snap = await execInTab(tab.id, pageSnapshot, [
-          { maxTextChars: 500, includeLinks: false, includeInteractive: false },
-        ]).catch(() => null);
-        if (snap?.pdfEmbeds?.length) {
-          targetUrl = snap.pdfEmbeds[0];
+        const embeds = await execInTab(tab.id, pageFindPdfEmbeds, []).catch(() => []);
+        if (Array.isArray(embeds) && embeds.length > 0) {
+          targetUrl = embeds[0];
         }
       }
 
@@ -1388,7 +1870,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           enabled: true,
         });
         disconnect();
-        await connect();
+        await connect({ force: true });
         return getPublicState();
       }
 
@@ -1455,6 +1937,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
 
       case "clear_log":
+        if (logPersistTimer) {
+          clearTimeout(logPersistTimer);
+          logPersistTimer = null;
+        }
         await saveSettings({ log: [] });
         return getPublicState();
 
@@ -1490,21 +1976,62 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     return;
   }
 
+  if (alarm.name === "ag-reconnect") {
+    if (settings.enabled && !intentionalClose) {
+      connect().catch(() => {});
+    }
+    return;
+  }
+
   if (alarm.name !== "ag-keepalive") return;
   if (!settings.enabled) return;
 
+  const now = Date.now();
   if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
     connect().catch(() => {});
-  } else if (ws.readyState === WebSocket.OPEN && lastPongAt > 0 && Date.now() - lastPongAt > PONG_STALE_MS) {
-    forceReconnect("Keepalive alarm detected stalled socket — reconnecting...");
+  } else if (ws.readyState === WebSocket.CONNECTING) {
+    if (connectingAt > 0 && now - connectingAt > CONNECT_TIMEOUT_MS) {
+      forceReconnect("Keepalive detected stalled handshake — reconnecting...");
+    }
+  } else if (ws.readyState === WebSocket.OPEN) {
+    if (!wsAuthenticated && authSentAt > 0 && now - authSentAt > AUTH_TIMEOUT_MS) {
+      forceReconnect("Keepalive detected stalled auth — reconnecting...");
+    } else if (lastPongAt > 0 && now - lastPongAt > PONG_STALE_MS) {
+      forceReconnect("Keepalive alarm detected stalled socket — reconnecting...");
+    } else if (wsAuthenticated && now - lastPingSentAt >= PING_INTERVAL_MS) {
+      sendPingNow(ws);
+    }
   }
 });
+
+// Network wake-up recovery
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("online", () => {
+    ensureInit()
+      .then(() => {
+        if (!settings.enabled || intentionalClose) return;
+        reconnectAttempt = 0;
+        if (!ws || ws.readyState !== WebSocket.OPEN || !wsAuthenticated) {
+          forceReconnect("Network restored — reconnecting...");
+        } else {
+          sendPingNow(ws);
+        }
+      })
+      .catch(() => {});
+  });
+}
 
 function ensureInit() {
   if (!initPromise) {
     initPromise = (async () => {
       await loadSettings();
-      chrome.alarms.create("ag-keepalive", { periodInMinutes: 0.5 });
+      const existingKeepalive =
+        typeof chrome.alarms.get === "function"
+          ? await chrome.alarms.get("ag-keepalive").catch(() => null)
+          : null;
+      if (!existingKeepalive) {
+        await chrome.alarms.create("ag-keepalive", { periodInMinutes: 0.5 });
+      }
       updateBadge();
       if (settings.enabled && settings.relayUrl && settings.token) {
         connect().catch(() => {});

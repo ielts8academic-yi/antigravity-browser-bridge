@@ -44,19 +44,20 @@ antigravity-browser-bridge/
 │   ├── tsconfig.json
 │   ├── wrangler.jsonc
 │   └── src/
-│       ├── index.ts                   # Auth, routing, REST API, Streamable HTTP /mcp (v1.1.0)
-│       ├── hub.ts                     # BridgeHub DO (WS hibernation + SQLite binary blobs)
+│       ├── index.ts                   # Auth, routing, REST API, Streamable HTTP /mcp (v1.2.0)
+│       ├── hub.ts                     # BridgeHub DO (WS hibernation, zombie eviction + SQLite blobs)
 │       └── tools.ts                   # 20 MCP tool schemas & descriptions
-├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.1.0)
-│   ├── manifest.json                  # Includes tabGroups permission
-│   ├── url-guard.js                   # Hardened URL/domain/path/scheme denylist matcher
-│   ├── tab-groups.js                  # Smart Auto-Group + explicit tab group manager
-│   ├── agent-overlay.js               # Shadow DOM agent cursor, focus box, ripple & pill
-│   ├── background.js                  # Service worker (WS watchdog, denylist, dispatcher)
-│   ├── cdp.js                         # chrome.debugger helper + session/alarm auto-detach
-│   ├── page-tools.js                  # Standalone DOM + Shadow DOM snapshot & form helpers
+├── extension/                         # Zero-build Chrome/Brave MV3 extension (v1.2.0)
+│   ├── manifest.json                  # Unchanged MV3 permissions (tabs, tabGroups, activeTab, scripting, debugger, storage, alarms)
+│   ├── url-guard.js                   # Hardened, WeakMap-cached denylist (wrapper-scheme & DNS-dot safe)
+│   ├── tab-groups.js                  # Smart Auto-Group + MV3-hydrated group manager
+│   ├── agent-overlay.js               # Two-tier GPU-composited cursor overlay + hidden-tab fast path
+│   ├── background.js                  # Service worker (singleflight WS, scoped cleanup, race-free nav waiter)
+│   ├── cdp.js                         # chrome.debugger helper + memoized hydration & self-heal
+│   ├── page-tools.js                  # Single-pass DOM/Shadow DOM snapshot, WeakRef refs & MutationObserver wait
 │   ├── popup.html / popup.css / popup.js
 │   └── icons/icon{16,48,128}.png
+├── tests/                             # Zero-dependency Node.js 22 unit test suite (node --test tests/*.test.mjs)
 ├── agent-kit/                         # Portable multi-account client tools
 │   ├── bridge-cli.mjs                 # Zero-dependency Node.js 22 CLI
 │   ├── mcp-stdio.mjs                  # Optional local stdio MCP proxy
@@ -66,7 +67,5 @@ antigravity-browser-bridge/
 │       ├── SKILL.md
 │       └── scripts/bridge-cli.mjs
 └── bundles/                           # Generated locally (gitignored) for release zips
-    ├── antigravity-browser-extension-v1.1.0.zip
-    ├── my-browser-bridge-skill-v1.1.0.zip
-    └── antigravity-browser-bridge-v1.1.0-handoff.zip
+    └── antigravity-browser-extension-v1.2.0.zip
 ```

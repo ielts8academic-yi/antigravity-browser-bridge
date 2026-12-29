@@ -2,108 +2,152 @@
 // Each exported function must remain standalone (no references to outer module scope).
 
 export function pageSnapshot(options = {}) {
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+  const includeText = options.includeText !== false && options.maxTextChars !== 0;
   const maxTextChars = Math.min(Math.max(Number(options.maxTextChars) || 20000, 500), 80000);
   const includeLinks = options.includeLinks !== false;
   const includeInteractive = options.includeInteractive !== false;
 
-  const queryAllDeep = (selector, maxCount = Infinity) => {
-    const out = [];
-    const seen = new Set();
-    const visit = (root) => {
-      if (!root || out.length >= maxCount) return;
-      try {
-        for (const el of root.querySelectorAll(selector)) {
-          if (!seen.has(el)) {
-            seen.add(el);
-            out.push(el);
-            if (out.length >= maxCount) return;
-          }
-        }
-      } catch {
-        // ignore invalid selector in root
+  // 1. Discover document + open shadow roots ONCE (skipping extension overlay host)
+  const roots = [document];
+  const seenRoots = new Set(roots);
+  const collectShadowRoots = (root) => {
+    if (!root || !root.querySelectorAll) return;
+    const all = root.querySelectorAll("*");
+    for (let i = 0; i < all.length; i++) {
+      const node = all[i];
+      if (node.id === OVERLAY_HOST_ID) continue;
+      if (node.shadowRoot && !seenRoots.has(node.shadowRoot)) {
+        seenRoots.add(node.shadowRoot);
+        roots.push(node.shadowRoot);
+        collectShadowRoots(node.shadowRoot);
       }
-      const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
-      for (const node of all) {
-        if (node.shadowRoot) {
-          visit(node.shadowRoot);
-          if (out.length >= maxCount) return;
-        }
-      }
-    };
-    visit(document);
-    return out;
-  };
-
-  const isVisible = (el) => {
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) return false;
-    const style = window.getComputedStyle(el);
-    if (style.visibility === "hidden" || style.display === "none" || parseFloat(style.opacity) === 0) {
-      return false;
     }
-    return true;
+  };
+  collectShadowRoots(document);
+
+  // Returns DOMRect if visible, null if hidden (single rect call; avoids getComputedStyle when checkVisibility exists)
+  const getVisibleRect = (el) => {
+    if (!el || el.hidden) return null;
+    if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return null;
+    const hasElCheckVisibility = typeof el.checkVisibility === "function";
+    if (hasElCheckVisibility) {
+      try {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+      } catch {
+        // fall through to getBoundingClientRect / getComputedStyle
+      }
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return null;
+    if (!hasElCheckVisibility) {
+      const style = window.getComputedStyle(el);
+      if (style.visibility === "hidden" || style.display === "none" || parseFloat(style.opacity) === 0) {
+        return null;
+      }
+    }
+    return rect;
   };
 
+  const cleanText = (str, maxLen) =>
+    String(str || "").replace(/\s+/g, " ").trim().slice(0, maxLen);
+
+  // Zero-layout label extraction using textContent instead of innerText
   const getLabel = (el) => {
     const aria = el.getAttribute("aria-label");
-    if (aria) return aria.trim();
+    if (aria) return cleanText(aria, 120);
     const id = el.getAttribute("id");
     if (id) {
       try {
         const root = el.getRootNode ? el.getRootNode() : document;
         const lbl = root.querySelector?.(`label[for="${CSS.escape(id)}"]`);
-        if (lbl && lbl.innerText) return lbl.innerText.trim();
+        if (lbl && lbl.textContent) {
+          const t = cleanText(lbl.textContent, 120);
+          if (t) return t;
+        }
       } catch {
         // ignore invalid selector
       }
     }
     if (el.labels && el.labels.length > 0) {
-      const txt = el.labels[0].innerText?.trim();
-      if (txt) return txt;
+      const t = cleanText(el.labels[0].textContent, 120);
+      if (t) return t;
     }
-    return (
+    return cleanText(
       el.getAttribute("placeholder") ||
-      el.getAttribute("title") ||
-      el.innerText ||
-      el.getAttribute("name") ||
-      el.getAttribute("value") ||
-      ""
-    )
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 120);
+        el.getAttribute("title") ||
+        el.textContent ||
+        el.getAttribute("name") ||
+        el.getAttribute("value") ||
+        "",
+      120
+    );
   };
 
-  const headings = queryAllDeep("h1, h2, h3", 200)
-    .filter(isVisible)
-    .slice(0, 40)
-    .map((h) => ({ level: h.tagName.toLowerCase(), text: (h.innerText || "").replace(/\s+/g, " ").trim().slice(0, 160) }))
-    .filter((h) => h.text);
-
-  const rawText = (document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
-  const textTruncated = rawText.length > maxTextChars;
-  const text = textTruncated ? rawText.slice(0, maxTextChars) : rawText;
-
-  const links = [];
-  if (includeLinks) {
+  // Helper: iterate matching elements across cached roots with early exit
+  const forEachMatch = (selector, maxScanned, callback) => {
     const seen = new Set();
-    for (const a of queryAllDeep("a[href]", 400)) {
-      if (!isVisible(a)) continue;
-      const href = a.href;
-      if (!href || (!href.startsWith("http://") && !href.startsWith("https://"))) continue;
-      if (seen.has(href)) continue;
-      seen.add(href);
-      links.push({
-        text: (a.innerText || a.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 100),
-        href,
-      });
-      if (links.length >= 60) break;
+    let scanned = 0;
+    for (let r = 0; r < roots.length; r++) {
+      let list;
+      try {
+        list = roots[r].querySelectorAll(selector);
+      } catch {
+        continue;
+      }
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        if (seen.has(el)) continue;
+        seen.add(el);
+        scanned++;
+        if (callback(el) === false || scanned >= maxScanned) return;
+      }
     }
+  };
+
+  // Headings: filter visible BEFORE slicing, stop at 40
+  const headings = [];
+  forEachMatch("h1, h2, h3", 600, (h) => {
+    if (!getVisibleRect(h)) return;
+    const text = cleanText(h.textContent, 160);
+    if (text) {
+      headings.push({ level: h.tagName.toLowerCase(), text });
+      if (headings.length >= 40) return false;
+    }
+  });
+
+  // Main page text (single innerText read, skipped when includeText=false or maxTextChars=0)
+  let text = "";
+  let textTruncated = false;
+  if (includeText) {
+    const rawText = (document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+    textTruncated = rawText.length > maxTextChars;
+    text = textTruncated ? rawText.slice(0, maxTextChars) : rawText;
   }
 
+  // Links: stop as soon as 60 visible unique links are collected
+  const links = [];
+  if (includeLinks) {
+    const seenHrefs = new Set();
+    forEachMatch("a[href]", 1500, (a) => {
+      const href = a.href;
+      if (!href || (!href.startsWith("http://") && !href.startsWith("https://"))) return;
+      if (seenHrefs.has(href)) return;
+      if (!getVisibleRect(a)) return;
+      seenHrefs.add(href);
+      links.push({
+        text: cleanText(a.textContent || a.getAttribute("aria-label") || "", 100),
+        href,
+      });
+      if (links.length >= 60) return false;
+    });
+  }
+
+  // Interactive elements: reuse rect from getVisibleRect + WeakRef storage
   const interactive = [];
   if (includeInteractive) {
     window.__agRefs = new Map();
+    const useWeakRef = typeof WeakRef === "function";
     const selector = [
       "a[href]",
       "button",
@@ -119,25 +163,25 @@ export function pageSnapshot(options = {}) {
       "[contenteditable='true']",
     ].join(",");
 
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
     let counter = 1;
-    for (const el of queryAllDeep(selector, 600)) {
-      if (!isVisible(el)) continue;
-      if (el.disabled) continue;
-      const ref = `e${counter++}`;
-      window.__agRefs.set(ref, el);
 
-      const rect = el.getBoundingClientRect();
+    forEachMatch(selector, 2500, (el) => {
+      if (el.disabled) return;
+      const rect = getVisibleRect(el);
+      if (!rect) return;
+
+      const ref = `e${counter++}`;
+      window.__agRefs.set(ref, useWeakRef ? new WeakRef(el) : el);
+
       const entry = {
         ref,
         tag: el.tagName.toLowerCase(),
         role: el.getAttribute("role") || undefined,
         type: el.getAttribute("type") || undefined,
         label: getLabel(el),
-        inViewport:
-          rect.bottom >= 0 &&
-          rect.right >= 0 &&
-          rect.top <= window.innerHeight &&
-          rect.left <= window.innerWidth,
+        inViewport: rect.bottom >= 0 && rect.right >= 0 && rect.top <= vh && rect.left <= vw,
       };
       if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
         if (el.type === "password") {
@@ -152,25 +196,26 @@ export function pageSnapshot(options = {}) {
         entry.href = el.href.slice(0, 200);
       }
       interactive.push(entry);
-      if (interactive.length >= 150) break;
-    }
+      if (interactive.length >= 150) return false;
+    });
   }
 
-  // Detect embedded PDFs (including inside open Shadow DOM) so fetch_pdf can discover them cleanly
+  // Detect embedded PDFs (reuses cached roots — zero extra DOM scan!)
   const pdfEmbeds = [];
-  for (const el of queryAllDeep(
+  forEachMatch(
     "embed[type*='pdf'], object[type*='pdf'], iframe[src*='.pdf'], embed[src*='.pdf']",
-    50
-  )) {
-    const src = el.getAttribute("src") || el.getAttribute("data") || "";
-    if (src) {
-      try {
-        pdfEmbeds.push(new URL(src, window.location.href).href);
-      } catch {
-        pdfEmbeds.push(src);
+    50,
+    (el) => {
+      const src = el.getAttribute("src") || el.getAttribute("data") || "";
+      if (src) {
+        try {
+          pdfEmbeds.push(new URL(src, window.location.href).href);
+        } catch {
+          pdfEmbeds.push(src);
+        }
       }
     }
-  }
+  );
 
   return {
     title: document.title,
@@ -191,17 +236,27 @@ export function pageSnapshot(options = {}) {
 }
 
 export function pageResolveTarget(params = {}) {
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
   const { ref, selector, text, focus = false, selectAll = false } = params;
 
   const queryOneDeep = (sel) => {
-    const direct = document.querySelector(sel);
-    if (direct) return direct;
+    try {
+      const direct = document.querySelector(sel);
+      if (direct) return direct;
+    } catch {
+      return null;
+    }
     const visit = (root) => {
       const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
       for (const node of all) {
+        if (node.id === OVERLAY_HOST_ID) continue;
         if (node.shadowRoot) {
-          const hit = node.shadowRoot.querySelector(sel);
-          if (hit) return hit;
+          try {
+            const hit = node.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+          } catch {
+            return null;
+          }
           const nested = visit(node.shadowRoot);
           if (nested) return nested;
         }
@@ -214,8 +269,13 @@ export function pageResolveTarget(params = {}) {
   const queryAllDeep = (sel) => {
     const out = [];
     const visit = (root) => {
-      for (const el of root.querySelectorAll(sel)) out.push(el);
+      try {
+        for (const el of root.querySelectorAll(sel)) out.push(el);
+      } catch {
+        // ignore
+      }
       for (const node of root.querySelectorAll("*")) {
+        if (node.id === OVERLAY_HOST_ID) continue;
         if (node.shadowRoot) visit(node.shadowRoot);
       }
     };
@@ -223,12 +283,14 @@ export function pageResolveTarget(params = {}) {
     return out;
   };
 
-  let el = null;
+  const unwrapRef = (r) => {
+    if (!r || !(window.__agRefs instanceof Map)) return null;
+    const raw = window.__agRefs.get(r);
+    const resolved = raw && typeof raw.deref === "function" ? raw.deref() : raw;
+    return resolved && resolved.isConnected ? resolved : null;
+  };
 
-  if (ref && window.__agRefs instanceof Map) {
-    el = window.__agRefs.get(ref) || null;
-    if (el && !el.isConnected) el = null;
-  }
+  let el = unwrapRef(ref);
   if (!el && selector) {
     el = queryOneDeep(selector);
   }
@@ -238,8 +300,8 @@ export function pageResolveTarget(params = {}) {
       "button, a, [role='button'], [role='link'], input[type='submit'], input[type='button'], label"
     );
     el =
-      candidates.find((c) => (c.innerText || c.value || c.getAttribute("aria-label") || "").trim().toLowerCase() === needle) ||
-      candidates.find((c) => (c.innerText || c.value || c.getAttribute("aria-label") || "").trim().toLowerCase().includes(needle)) ||
+      candidates.find((c) => (c.textContent || c.value || c.getAttribute("aria-label") || "").trim().toLowerCase() === needle) ||
+      candidates.find((c) => (c.textContent || c.value || c.getAttribute("aria-label") || "").trim().toLowerCase().includes(needle)) ||
       null;
   }
 
@@ -286,20 +348,30 @@ export function pageResolveTarget(params = {}) {
     },
     tag: el.tagName.toLowerCase(),
     type: el.getAttribute("type") || undefined,
-    text: (el.innerText || el.value || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 100),
+    text: (el.textContent || el.value || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 100),
   };
 }
 
 export function pageSelectOption(params = {}) {
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
   const { ref, selector, value } = params;
   const queryOneDeep = (sel) => {
-    const direct = document.querySelector(sel);
-    if (direct) return direct;
+    try {
+      const direct = document.querySelector(sel);
+      if (direct) return direct;
+    } catch {
+      return null;
+    }
     const visit = (root) => {
       for (const node of root.querySelectorAll("*")) {
+        if (node.id === OVERLAY_HOST_ID) continue;
         if (node.shadowRoot) {
-          const hit = node.shadowRoot.querySelector(sel);
-          if (hit) return hit;
+          try {
+            const hit = node.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+          } catch {
+            return null;
+          }
           const nested = visit(node.shadowRoot);
           if (nested) return nested;
         }
@@ -311,7 +383,8 @@ export function pageSelectOption(params = {}) {
 
   let el = null;
   if (ref && window.__agRefs instanceof Map) {
-    el = window.__agRefs.get(ref) || null;
+    const raw = window.__agRefs.get(ref);
+    el = raw && typeof raw.deref === "function" ? raw.deref() : raw;
     if (el && !el.isConnected) el = null;
   }
   if (!el && selector) el = queryOneDeep(selector);
@@ -361,14 +434,24 @@ export function pageSelectOption(params = {}) {
 }
 
 export function pageFillForm(fields = []) {
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
   const queryOneDeep = (sel) => {
-    const direct = document.querySelector(sel);
-    if (direct) return direct;
+    try {
+      const direct = document.querySelector(sel);
+      if (direct) return direct;
+    } catch {
+      return null;
+    }
     const visit = (root) => {
       for (const node of root.querySelectorAll("*")) {
+        if (node.id === OVERLAY_HOST_ID) continue;
         if (node.shadowRoot) {
-          const hit = node.shadowRoot.querySelector(sel);
-          if (hit) return hit;
+          try {
+            const hit = node.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+          } catch {
+            return null;
+          }
           const nested = visit(node.shadowRoot);
           if (nested) return nested;
         }
@@ -382,7 +465,8 @@ export function pageFillForm(fields = []) {
   for (const field of fields) {
     let el = null;
     if (field.ref && window.__agRefs instanceof Map) {
-      el = window.__agRefs.get(field.ref) || null;
+      const raw = window.__agRefs.get(field.ref);
+      el = raw && typeof raw.deref === "function" ? raw.deref() : raw;
       if (el && !el.isConnected) el = null;
     }
     if (!el && field.selector) el = queryOneDeep(field.selector);
@@ -453,15 +537,25 @@ export function pageFillForm(fields = []) {
 }
 
 export function pageScroll(params = {}) {
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
   const { direction, amount = 600, ref, selector } = params;
   const queryOneDeep = (sel) => {
-    const direct = document.querySelector(sel);
-    if (direct) return direct;
+    try {
+      const direct = document.querySelector(sel);
+      if (direct) return direct;
+    } catch {
+      return null;
+    }
     const visit = (root) => {
       for (const node of root.querySelectorAll("*")) {
+        if (node.id === OVERLAY_HOST_ID) continue;
         if (node.shadowRoot) {
-          const hit = node.shadowRoot.querySelector(sel);
-          if (hit) return hit;
+          try {
+            const hit = node.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+          } catch {
+            return null;
+          }
           const nested = visit(node.shadowRoot);
           if (nested) return nested;
         }
@@ -473,8 +567,12 @@ export function pageScroll(params = {}) {
 
   let targetRect = null;
   if (ref || selector) {
-    let el = ref && window.__agRefs instanceof Map ? window.__agRefs.get(ref) : null;
-    if (el && !el.isConnected) el = null;
+    let el = null;
+    if (ref && window.__agRefs instanceof Map) {
+      const raw = window.__agRefs.get(ref);
+      el = raw && typeof raw.deref === "function" ? raw.deref() : raw;
+      if (el && !el.isConnected) el = null;
+    }
     if (!el && selector) el = queryOneDeep(selector);
     if (el) {
       el.scrollIntoView({ behavior: "instant", block: "center" });
@@ -508,16 +606,175 @@ export function pageScroll(params = {}) {
   };
 }
 
-export function pageCheckWait(params = {}) {
-  const { selector, text, urlIncludes } = params;
+export function pageFindPdfEmbeds() {
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+  const SEL = "embed[type*='pdf'], object[type*='pdf'], iframe[src*='.pdf'], embed[src*='.pdf']";
+  const found = new Set();
+
+  const scanRoot = (root) => {
+    try {
+      for (const el of root.querySelectorAll(SEL)) {
+        const src = el.getAttribute("src") || el.getAttribute("data") || "";
+        if (!src) continue;
+        try {
+          found.add(new URL(src, window.location.href).href);
+        } catch {
+          found.add(src);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  scanRoot(document);
+  if (found.size === 0) {
+    const visitShadows = (root) => {
+      for (const node of root.querySelectorAll("*")) {
+        if (node.id === OVERLAY_HOST_ID) continue;
+        if (node.shadowRoot) {
+          scanRoot(node.shadowRoot);
+          if (found.size > 0) return;
+          visitShadows(node.shadowRoot);
+        }
+      }
+    };
+    visitShadows(document);
+  }
+  return Array.from(found);
+}
+
+export async function pageWaitForCondition(params = {}) {
+  const { selector, text, urlIncludes, sliceMs = 3000 } = params;
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+
   const queryOneDeep = (sel) => {
-    const direct = document.querySelector(sel);
-    if (direct) return direct;
+    try {
+      const direct = document.querySelector(sel);
+      if (direct) return direct;
+    } catch {
+      return null;
+    }
     const visit = (root) => {
       for (const node of root.querySelectorAll("*")) {
+        if (node.id === OVERLAY_HOST_ID) continue;
         if (node.shadowRoot) {
-          const hit = node.shadowRoot.querySelector(sel);
-          if (hit) return hit;
+          try {
+            const hit = node.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+          } catch {
+            return null;
+          }
+          const nested = visit(node.shadowRoot);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    };
+    return visit(document);
+  };
+
+  const checkNow = () => {
+    const href = window.location.href;
+    if (urlIncludes && !href.includes(urlIncludes)) return false;
+    if (selector && !queryOneDeep(selector)) return false;
+    if (text) {
+      // Fast zero-layout pre-check: if textContent doesn't contain the substring
+      // (after whitespace collapse if multi-word), skip expensive innerText completely.
+      const rawContent = document.body?.textContent || "";
+      if (!rawContent.includes(text)) {
+        if (!rawContent.replace(/\s+/g, " ").includes(text.replace(/\s+/g, " "))) {
+          return false;
+        }
+      }
+      if (!(document.body?.innerText || "").includes(text)) return false;
+    }
+    return true;
+  };
+
+  if (checkNow()) {
+    return { matched: true, url: window.location.href, title: document.title };
+  }
+
+  const maxWait = Math.min(Math.max(Number(sliceMs) || 3000, 200), 5000);
+  return new Promise((resolve) => {
+    let settled = false;
+    let debounceTimer = null;
+    let pollTimer = null;
+    let deadlineTimer = null;
+    let observer = null;
+
+    const finish = (matched) => {
+      if (settled) return;
+      settled = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      resolve(
+        matched
+          ? { matched: true, url: window.location.href, title: document.title }
+          : { matched: false, url: window.location.href }
+      );
+    };
+
+    const scheduleCheck = () => {
+      if (settled || debounceTimer) return;
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (checkNow()) finish(true);
+      }, 150);
+    };
+
+    try {
+      if (document.documentElement && typeof MutationObserver === "function") {
+        observer = new MutationObserver(scheduleCheck);
+        observer.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          characterData: Boolean(text),
+          attributes: Boolean(selector),
+        });
+      }
+    } catch {
+      // fallback to interval below
+    }
+
+    // Low-frequency fallback for SPA history.pushState or Shadow DOM mutations
+    pollTimer = setInterval(() => {
+      if (checkNow()) finish(true);
+    }, 1000);
+
+    deadlineTimer = setTimeout(() => finish(false), maxWait);
+  });
+}
+
+export function pageCheckWait(params = {}) {
+  const OVERLAY_HOST_ID = "__ag_agent_overlay_host__";
+  const { selector, text, urlIncludes } = params;
+  const queryOneDeep = (sel) => {
+    try {
+      const direct = document.querySelector(sel);
+      if (direct) return direct;
+    } catch {
+      return null;
+    }
+    const visit = (root) => {
+      for (const node of root.querySelectorAll("*")) {
+        if (node.id === OVERLAY_HOST_ID) continue;
+        if (node.shadowRoot) {
+          try {
+            const hit = node.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+          } catch {
+            return null;
+          }
           const nested = visit(node.shadowRoot);
           if (nested) return nested;
         }
@@ -533,8 +790,16 @@ export function pageCheckWait(params = {}) {
   if (selector && !queryOneDeep(selector)) {
     return { matched: false, url: window.location.href };
   }
-  if (text && !(document.body?.innerText || "").includes(text)) {
-    return { matched: false, url: window.location.href };
+  if (text) {
+    const rawContent = document.body?.textContent || "";
+    if (!rawContent.includes(text)) {
+      if (!rawContent.replace(/\s+/g, " ").includes(text.replace(/\s+/g, " "))) {
+        return { matched: false, url: window.location.href };
+      }
+    }
+    if (!(document.body?.innerText || "").includes(text)) {
+      return { matched: false, url: window.location.href };
+    }
   }
   return { matched: true, url: window.location.href, title: document.title };
 }

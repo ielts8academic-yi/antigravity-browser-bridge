@@ -77,7 +77,7 @@ function renderState(state) {
   $("followAgentLabel").textContent = followOn ? "Follow Agent: ON" : "Follow Agent: OFF";
 
   if (document.activeElement !== $("relayUrl")) $("relayUrl").value = s.relayUrl || "";
-  if (document.activeElement !== $("token")) $("token").value = s.token || "";
+  if ("token" in s && document.activeElement !== $("token")) $("token").value = s.token || "";
   if (document.activeElement !== $("room")) $("room").value = s.room || "default";
   if (document.activeElement !== $("denylist")) {
     $("denylist").value = (s.denylist || []).join("\n");

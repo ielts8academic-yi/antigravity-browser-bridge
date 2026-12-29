@@ -3,9 +3,12 @@
 
 const SESSION_KEY = "ag_attached_tabs";
 const DETACH_ALARM_PREFIX = "ag-detach-";
+const ALARM_DEBOUNCE_MS = 10_000;
 
 const attachedTabs = new Set();
+const lastAlarmScheduledAt = new Map();
 let autoDetachMinutes = 2;
+let sessionLoadPromise = null;
 
 async function persistAttachedTabs() {
   try {
@@ -17,21 +20,27 @@ async function persistAttachedTabs() {
   }
 }
 
-async function loadSessionAttachedTabs() {
-  try {
-    if (chrome.storage?.session) {
-      const data = await chrome.storage.session.get(SESSION_KEY);
-      const ids = Array.isArray(data?.[SESSION_KEY]) ? data[SESSION_KEY] : [];
-      for (const id of ids) {
-        if (typeof id === "number") attachedTabs.add(id);
+function ensureSessionLoaded() {
+  if (!sessionLoadPromise) {
+    sessionLoadPromise = (async () => {
+      try {
+        if (chrome.storage?.session) {
+          const data = await chrome.storage.session.get(SESSION_KEY);
+          const ids = Array.isArray(data?.[SESSION_KEY]) ? data[SESSION_KEY] : [];
+          for (const id of ids) {
+            if (typeof id === "number") attachedTabs.add(id);
+          }
+        }
+      } catch {
+        sessionLoadPromise = null; // allow retry on transient error
       }
-    }
-  } catch {
-    // ignore
+    })();
   }
+  return sessionLoadPromise;
 }
 
 function clearDetachAlarm(tabId) {
+  lastAlarmScheduledAt.delete(tabId);
   try {
     chrome.alarms.clear(`${DETACH_ALARM_PREFIX}${tabId}`);
   } catch {
@@ -39,10 +48,18 @@ function clearDetachAlarm(tabId) {
   }
 }
 
-function scheduleDetach(tabId) {
-  clearDetachAlarm(tabId);
-  if (autoDetachMinutes <= 0) return;
+function scheduleDetach(tabId, { force = false } = {}) {
+  if (autoDetachMinutes <= 0) {
+    clearDetachAlarm(tabId);
+    return;
+  }
+  const now = Date.now();
+  const prev = lastAlarmScheduledAt.get(tabId) || 0;
+  if (!force && now - prev < ALARM_DEBOUNCE_MS) return;
+
+  lastAlarmScheduledAt.set(tabId, now);
   try {
+    // chrome.alarms.create with the same name atomically replaces any existing alarm
     chrome.alarms.create(`${DETACH_ALARM_PREFIX}${tabId}`, {
       delayInMinutes: Math.max(autoDetachMinutes, 0.5),
     });
@@ -51,19 +68,26 @@ function scheduleDetach(tabId) {
   }
 }
 
-chrome.debugger.onDetach.addListener((source) => {
-  if (typeof source.tabId === "number") {
-    attachedTabs.delete(source.tabId);
-    clearDetachAlarm(source.tabId);
-    persistAttachedTabs();
-  }
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  attachedTabs.delete(tabId);
+async function handleTabDetachedOrRemoved(tabId) {
+  await ensureSessionLoaded();
+  if (!attachedTabs.delete(tabId)) return; // unrelated tab -> zero alarm/storage writes
   clearDetachAlarm(tabId);
-  persistAttachedTabs();
-});
+  await persistAttachedTabs();
+}
+
+if (typeof chrome !== "undefined" && chrome.debugger?.onDetach) {
+  chrome.debugger.onDetach.addListener((source) => {
+    if (typeof source?.tabId === "number") {
+      handleTabDetachedOrRemoved(source.tabId).catch(() => {});
+    }
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    handleTabDetachedOrRemoved(tabId).catch(() => {});
+  });
+}
 
 export function isDetachAlarm(alarmName) {
   return typeof alarmName === "string" && alarmName.startsWith(DETACH_ALARM_PREFIX);
@@ -77,11 +101,15 @@ export function getTabIdFromDetachAlarm(alarmName) {
 
 export function setAutoDetachMinutes(minutes) {
   const m = Number(minutes);
-  autoDetachMinutes = Number.isFinite(m) && m > 0 ? m : 0;
+  const next = Number.isFinite(m) && m > 0 ? m : 0;
+  if (next !== autoDetachMinutes) {
+    autoDetachMinutes = next;
+    lastAlarmScheduledAt.clear();
+  }
 }
 
 export async function ensureAttached(tabId) {
-  await loadSessionAttachedTabs();
+  await ensureSessionLoaded();
   if (attachedTabs.has(tabId)) {
     scheduleDetach(tabId);
     return;
@@ -89,22 +117,31 @@ export async function ensureAttached(tabId) {
   try {
     await chrome.debugger.attach({ tabId }, "1.3");
   } catch (err) {
-    const msg = String(err?.message || err);
-    if (!msg.includes("Another debugger is already attached") && !msg.includes("already attached")) {
+    const lower = String(err?.message || err).toLowerCase();
+    if (!lower.includes("already attached")) {
       throw err;
     }
-    // If attached by our own extension prior to SW restart, verify via a lightweight command later
+    // Verify whether WE own the attachment (e.g., across SW restart) vs user DevTools
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Schema.getDomains");
+    } catch {
+      throw new Error(
+        `Cannot attach debugger to tab ${tabId}: another debugger (such as DevTools) is already attached. Close DevTools on this tab and try again.`
+      );
+    }
   }
   attachedTabs.add(tabId);
   await persistAttachedTabs();
-  scheduleDetach(tabId);
+  scheduleDetach(tabId, { force: true });
 }
 
 export async function detachTab(tabId) {
-  await loadSessionAttachedTabs();
+  await ensureSessionLoaded();
   clearDetachAlarm(tabId);
   const wasTracked = attachedTabs.delete(tabId);
-  await persistAttachedTabs();
+  if (wasTracked) {
+    await persistAttachedTabs();
+  }
   try {
     await chrome.debugger.detach({ tabId });
     return true;
@@ -114,7 +151,7 @@ export async function detachTab(tabId) {
 }
 
 export async function detachAll() {
-  await loadSessionAttachedTabs();
+  await ensureSessionLoaded();
   const ids = new Set(attachedTabs);
 
   // Also check debugger targets in case session storage missed an attached tab
@@ -130,9 +167,10 @@ export async function detachAll() {
   }
 
   let detached = 0;
+  let dirty = false;
   for (const id of ids) {
     clearDetachAlarm(id);
-    attachedTabs.delete(id);
+    if (attachedTabs.delete(id)) dirty = true;
     try {
       await chrome.debugger.detach({ tabId: id });
       detached++;
@@ -140,7 +178,9 @@ export async function detachAll() {
       // Not attached by this extension or tab closed
     }
   }
-  await persistAttachedTabs();
+  if (dirty) {
+    await persistAttachedTabs();
+  }
   return detached;
 }
 
@@ -151,14 +191,24 @@ export async function sendCommand(tabId, method, params = {}) {
     scheduleDetach(tabId);
     return res;
   } catch (err) {
-    const msg = String(err?.message || err);
-    if (msg.includes("Not attached") || msg.includes("detached")) {
+    const lower = String(err?.message || err).toLowerCase();
+    if (lower.includes("not attached") || lower.includes("detached")) {
       attachedTabs.delete(tabId);
       await persistAttachedTabs();
-      await chrome.debugger.attach({ tabId }, "1.3");
+      try {
+        await chrome.debugger.attach({ tabId }, "1.3");
+      } catch (reattachErr) {
+        const rl = String(reattachErr?.message || reattachErr).toLowerCase();
+        if (rl.includes("already attached")) {
+          throw new Error(
+            `Cannot re-attach debugger to tab ${tabId}: another debugger (such as DevTools) is attached. Close DevTools on this tab and try again.`
+          );
+        }
+        throw reattachErr;
+      }
       attachedTabs.add(tabId);
       await persistAttachedTabs();
-      scheduleDetach(tabId);
+      scheduleDetach(tabId, { force: true });
       return chrome.debugger.sendCommand({ tabId }, method, params);
     }
     throw err;

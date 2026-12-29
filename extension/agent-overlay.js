@@ -5,26 +5,14 @@
 export function overlayShowAction(payload = {}) {
   const HOST_ID = "__ag_agent_overlay_host__";
   const STATE_KEY = "__agAgentOverlayState";
-
-  const {
-    kind = "action", // move | click | type | fill | scroll | select | wait | navigate | badge
-    label = "Antigravity working…",
-    x = null,
-    y = null,
-    rect = null, // { left, top, width, height }
-    button = "left",
-    clickCount = 1,
-    glideMs = 200,
-    idleMs = 8000,
-    accentColor = "#3b82f6",
-  } = payload || {};
+  const DISPATCH_KEY = "__agOverlayDispatch";
 
   if (!document.documentElement) return { ok: false, reason: "no_document" };
 
   let state = window[STATE_KEY];
   let host = document.getElementById(HOST_ID);
 
-  if (!host || !host.shadowRoot || !state) {
+  if (!host || !host.shadowRoot || !state || typeof window[DISPATCH_KEY] !== "function") {
     if (host) {
       try {
         host.remove();
@@ -32,6 +20,8 @@ export function overlayShowAction(payload = {}) {
         // ignore
       }
     }
+
+    const initialAccent = (payload && payload.accentColor) || "#3b82f6";
 
     host = document.createElement("div");
     host.id = HOST_ID;
@@ -72,19 +62,22 @@ export function overlayShowAction(payload = {}) {
         inset: 0;
         pointer-events: none;
         box-shadow: inset 0 0 0 2.5px var(--ag-accent, #3b82f6),
-                    inset 0 0 24px rgba(59, 130, 246, 0.16);
+                    inset 0 0 24px color-mix(in srgb, var(--ag-accent, #3b82f6) 16%, transparent);
         opacity: 0.92;
         transition: opacity 180ms ease;
       }
       .ag-focus {
         position: fixed;
+        left: 0;
+        top: 0;
         pointer-events: none;
         border: 2px solid var(--ag-accent, #3b82f6);
-        background: rgba(59, 130, 246, 0.12);
+        background: color-mix(in srgb, var(--ag-accent, #3b82f6) 12%, transparent);
         border-radius: 6px;
-        box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--ag-accent, #3b82f6) 22%, transparent);
         opacity: 0;
-        transition: left 140ms ease, top 140ms ease, width 140ms ease, height 140ms ease, opacity 140ms ease;
+        transform: translate3d(-9999px, -9999px, 0);
+        transition: opacity 120ms ease;
         box-sizing: border-box;
       }
       .ag-focus.ag-visible {
@@ -136,8 +129,8 @@ export function overlayShowAction(payload = {}) {
         margin-left: -7px;
         margin-top: -7px;
         border-radius: 999px;
-        border: 2.5px solid var(--ag-ripple-color, #3b82f6);
-        background: rgba(59, 130, 246, 0.22);
+        border: 2.5px solid var(--ag-ripple-color, var(--ag-accent, #3b82f6));
+        background: color-mix(in srgb, var(--ag-ripple-color, var(--ag-accent, #3b82f6)) 22%, transparent);
         pointer-events: none;
         animation: agRipplePop 460ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
       }
@@ -156,11 +149,10 @@ export function overlayShowAction(payload = {}) {
         max-width: min(440px, calc(100vw - 32px));
         padding: 7px 13px;
         border-radius: 999px;
-        background: rgba(15, 17, 21, 0.9);
+        background: rgba(15, 17, 21, 0.94);
         color: #e6edf3;
-        border: 1px solid rgba(88, 166, 255, 0.45);
+        border: 1px solid color-mix(in srgb, var(--ag-accent, #3b82f6) 45%, transparent);
         box-shadow: 0 6px 24px rgba(0, 0, 0, 0.36);
-        backdrop-filter: blur(8px);
         font-size: 12px;
         font-weight: 500;
         line-height: 1.25;
@@ -169,18 +161,26 @@ export function overlayShowAction(payload = {}) {
         text-overflow: ellipsis;
       }
       .ag-dot {
+        position: relative;
         width: 8px;
         height: 8px;
         border-radius: 999px;
         background: #3fb950;
         flex: 0 0 auto;
-        box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.7);
+      }
+      .ag-dot::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        background: rgba(63, 185, 80, 0.55);
+        will-change: transform, opacity;
         animation: agPulse 1.4s ease-out infinite;
       }
       @keyframes agPulse {
-        0% { box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.65); }
-        70% { box-shadow: 0 0 0 7px rgba(63, 185, 80, 0); }
-        100% { box-shadow: 0 0 0 0 rgba(63, 185, 80, 0); }
+        0% { transform: scale(1); opacity: 0.75; }
+        70% { transform: scale(2.6); opacity: 0; }
+        100% { transform: scale(2.6); opacity: 0; }
       }
       .ag-pill-text {
         overflow: hidden;
@@ -188,13 +188,14 @@ export function overlayShowAction(payload = {}) {
       }
       @media (prefers-reduced-motion: reduce) {
         .ag-cursor, .ag-focus, .ag-root { transition: none !important; }
-        .ag-ripple, .ag-dot { animation: none !important; }
+        .ag-ripple, .ag-dot::after { animation: none !important; }
+        .ag-dot::after { opacity: 0 !important; }
       }
     `;
 
     const root = document.createElement("div");
     root.className = "ag-root";
-    root.style.setProperty("--ag-accent", accentColor);
+    root.style.setProperty("--ag-accent", initialAccent);
 
     const frame = document.createElement("div");
     frame.className = "ag-frame";
@@ -206,7 +207,7 @@ export function overlayShowAction(payload = {}) {
     cursor.className = "ag-cursor";
     cursor.innerHTML = `
       <svg class="ag-cursor-svg" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-        <path d="M3 2.5L19.5 11.2L12.1 13.1L9.6 20.5L3 2.5Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
+        <path d="M3 2.5L19.5 11.2L12.1 13.1L9.6 20.5L3 2.5Z" fill="var(--ag-accent, #3B82F6)" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
       </svg>
       <span class="ag-cursor-tag">Antigravity</span>
     `;
@@ -224,6 +225,81 @@ export function overlayShowAction(payload = {}) {
 
     document.documentElement.appendChild(host);
 
+    const clearEffectTimers = (s) => {
+      if (s.clickTimer) {
+        clearTimeout(s.clickTimer);
+        s.clickTimer = null;
+      }
+      if (s.actionDelayTimer) {
+        clearTimeout(s.actionDelayTimer);
+        s.actionDelayTimer = null;
+      }
+      if (s.rippleTimers) {
+        for (const id of s.rippleTimers) clearTimeout(id);
+        s.rippleTimers.clear();
+      }
+    };
+
+    const scheduleIdle = (s, ms) => {
+      if (s.idleTimer) clearTimeout(s.idleTimer);
+      if (s.fadeTimer) clearTimeout(s.fadeTimer);
+      const effectiveIdle = Math.min(Math.max(Number(ms) || 8000, 1500), 60000);
+      s.lastIdleMs = effectiveIdle;
+      s.idleTimer = setTimeout(() => {
+        if (s.hiddenForScreenshot) {
+          s.idleTimer = null;
+          return;
+        }
+        s.root.classList.add("ag-fading");
+        s.fadeTimer = setTimeout(() => {
+          clearEffectTimers(s);
+          try {
+            s.host.remove();
+          } catch {
+            // ignore
+          }
+          if (window[STATE_KEY] === s) {
+            delete window[STATE_KEY];
+            delete window[DISPATCH_KEY];
+          }
+        }, 220);
+      }, effectiveIdle);
+    };
+
+    const triggerClickFeedback = (s, rx, ry, button, clickCount, accentColor) => {
+      s.cursor.classList.add("ag-clicking");
+      if (s.clickTimer) clearTimeout(s.clickTimer);
+      s.clickTimer = setTimeout(() => {
+        s.clickTimer = null;
+        s.cursor.classList.remove("ag-clicking");
+      }, 150);
+
+      const rippleColor =
+        button === "right" ? "#a855f7" : clickCount >= 2 ? "#f59e0b" : accentColor;
+      const rings = Math.min(Math.max(Number(clickCount) || 1, 1), 2);
+      for (let r = 0; r < rings; r++) {
+        const spawnTimer = setTimeout(() => {
+          s.rippleTimers.delete(spawnTimer);
+          const ripple = document.createElement("div");
+          ripple.className = "ag-ripple";
+          ripple.style.left = `${Math.round(rx)}px`;
+          ripple.style.top = `${Math.round(ry)}px`;
+          ripple.style.setProperty("--ag-ripple-color", rippleColor);
+          s.root.appendChild(ripple);
+          const removeTimer = setTimeout(() => {
+            s.rippleTimers.delete(removeTimer);
+            try {
+              ripple.remove();
+            } catch {
+              // ignore
+            }
+          }, 500);
+          s.rippleTimers.add(removeTimer);
+        }, r * 110);
+        s.rippleTimers.add(spawnTimer);
+      }
+    };
+
     state = {
       host,
       root,
@@ -233,149 +309,201 @@ export function overlayShowAction(payload = {}) {
       lastX: Math.round(window.innerWidth * 0.5),
       lastY: Math.round(window.innerHeight * 0.5),
       hasPositioned: false,
+      hiddenForScreenshot: false,
+      lastIdleMs: 8000,
       idleTimer: null,
       fadeTimer: null,
       clickTimer: null,
+      actionDelayTimer: null,
+      rippleTimers: new Set(),
+      scheduleIdle: (ms) => scheduleIdle(state, ms),
     };
     window[STATE_KEY] = state;
-  }
 
-  // Restore visibility if previously hidden or fading
-  if (state.idleTimer) clearTimeout(state.idleTimer);
-  if (state.fadeTimer) clearTimeout(state.fadeTimer);
-  state.host.style.removeProperty("display");
-  state.host.style.removeProperty("visibility");
-  state.root.classList.remove("ag-fading");
-  state.root.style.setProperty("--ag-accent", accentColor);
+    window[DISPATCH_KEY] = (p = {}) => {
+      const s = window[STATE_KEY];
+      if (!s || !s.host || !s.host.isConnected) {
+        return { ok: false, needsBootstrap: true };
+      }
 
-  // Update floating pill text
-  state.pillText.textContent = String(label || "Antigravity working…").slice(0, 96);
+      const {
+        kind = "action", // move | click | move_and_click | type | fill | scroll | select | wait | navigate | badge
+        label = "Antigravity working…",
+        x = null,
+        y = null,
+        rect = null,
+        button = "left",
+        clickCount = 1,
+        glideMs = 200,
+        idleMs = 8000,
+        accentColor = "#3b82f6",
+      } = p || {};
 
-  // Update element focus highlight box
-  if (
-    rect &&
-    typeof rect.left === "number" &&
-    typeof rect.top === "number" &&
-    typeof rect.width === "number" &&
-    typeof rect.height === "number" &&
-    rect.width > 0 &&
-    rect.height > 0
-  ) {
-    const pad = 3;
-    state.focusBox.style.left = `${Math.round(rect.left - pad)}px`;
-    state.focusBox.style.top = `${Math.round(rect.top - pad)}px`;
-    state.focusBox.style.width = `${Math.round(rect.width + pad * 2)}px`;
-    state.focusBox.style.height = `${Math.round(rect.height + pad * 2)}px`;
-    state.focusBox.classList.add("ag-visible");
-  } else if (kind !== "click") {
-    state.focusBox.classList.remove("ag-visible");
-  }
+      // Restore visibility if previously hidden or fading
+      if (s.idleTimer) clearTimeout(s.idleTimer);
+      if (s.fadeTimer) clearTimeout(s.fadeTimer);
+      if (s.actionDelayTimer) {
+        clearTimeout(s.actionDelayTimer);
+        s.actionDelayTimer = null;
+      }
+      s.hiddenForScreenshot = false;
+      s.host.style.removeProperty("display");
+      s.host.style.removeProperty("visibility");
+      s.root.classList.remove("ag-fading");
+      s.root.style.setProperty("--ag-accent", accentColor);
 
-  // Move cursor smoothly to (x, y)
-  const hasCoords = typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y);
-  const clampedGlide = Math.min(Math.max(Number(glideMs) || 0, 0), 500);
+      // Update floating pill text
+      s.pillText.textContent = String(label || "Antigravity working…").slice(0, 96);
 
-  if (hasCoords) {
-    if (!state.hasPositioned) {
-      // Start near viewport center-top on very first appearance so the glide feels natural
-      const startX = Math.max(24, Math.min(window.innerWidth - 24, state.lastX));
-      const startY = Math.max(24, Math.min(window.innerHeight - 24, state.lastY));
-      state.cursor.style.transition = "none";
-      state.cursor.style.transform = `translate3d(${startX}px, ${startY}px, 0)`;
-      state.cursor.classList.add("ag-visible");
-      // Force layout flush before animating to destination
-      void state.cursor.getBoundingClientRect();
-      state.hasPositioned = true;
-    }
+      // Update element focus highlight box via transform (zero layout transition)
+      if (
+        rect &&
+        typeof rect.left === "number" &&
+        typeof rect.top === "number" &&
+        typeof rect.width === "number" &&
+        typeof rect.height === "number" &&
+        rect.width > 0 &&
+        rect.height > 0
+      ) {
+        const pad = 3;
+        s.focusBox.style.transform = `translate3d(${Math.round(rect.left - pad)}px, ${Math.round(rect.top - pad)}px, 0)`;
+        s.focusBox.style.width = `${Math.round(rect.width + pad * 2)}px`;
+        s.focusBox.style.height = `${Math.round(rect.height + pad * 2)}px`;
+        s.focusBox.classList.add("ag-visible");
+      } else if (kind !== "click") {
+        s.focusBox.classList.remove("ag-visible");
+      }
 
-    state.cursor.style.transition =
-      clampedGlide > 0
-        ? `transform ${clampedGlide}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease`
-        : "opacity 140ms ease";
-    state.cursor.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
-    state.cursor.classList.add("ag-visible");
-    state.lastX = x;
-    state.lastY = y;
-  }
+      // Move cursor smoothly to (x, y)
+      const hasCoords =
+        typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y);
+      const clampedGlide = Math.min(Math.max(Number(glideMs) || 0, 0), 500);
 
-  // Click ripple + cursor press feedback
-  if (kind === "click" && hasCoords) {
-    state.cursor.classList.add("ag-clicking");
-    if (state.clickTimer) clearTimeout(state.clickTimer);
-    state.clickTimer = setTimeout(() => {
-      state.cursor.classList.remove("ag-clicking");
-    }, 150);
-
-    const rippleColor =
-      button === "right" ? "#a855f7" : clickCount >= 2 ? "#f59e0b" : accentColor;
-    const rings = Math.min(Math.max(Number(clickCount) || 1, 1), 2);
-    for (let r = 0; r < rings; r++) {
-      setTimeout(() => {
-        const ripple = document.createElement("div");
-        ripple.className = "ag-ripple";
-        ripple.style.left = `${Math.round(x)}px`;
-        ripple.style.top = `${Math.round(y)}px`;
-        ripple.style.setProperty("--ag-ripple-color", rippleColor);
-        state.root.appendChild(ripple);
-        setTimeout(() => {
-          try {
-            ripple.remove();
-          } catch {
-            // ignore
+      if (hasCoords) {
+        if (!s.hasPositioned) {
+          const startX = Math.max(24, Math.min(window.innerWidth - 24, s.lastX));
+          const startY = Math.max(24, Math.min(window.innerHeight - 24, s.lastY));
+          s.cursor.style.transition = "none";
+          s.cursor.style.transform = `translate3d(${startX}px, ${startY}px, 0)`;
+          s.cursor.classList.add("ag-visible");
+          if (clampedGlide > 0) {
+            void s.cursor.getBoundingClientRect();
           }
-        }, 500);
-      }, r * 110);
-    }
+          s.hasPositioned = true;
+        }
+
+        s.cursor.style.transition =
+          clampedGlide > 0
+            ? `transform ${clampedGlide}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease`
+            : "opacity 140ms ease";
+        s.cursor.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+        s.cursor.classList.add("ag-visible");
+        s.lastX = x;
+        s.lastY = y;
+      }
+
+      // Click ripple + cursor press feedback (immediate for "click", deferred by glide for "move_and_click")
+      if (hasCoords && kind === "click") {
+        triggerClickFeedback(s, x, y, button, clickCount, accentColor);
+      } else if (hasCoords && kind === "move_and_click") {
+        if (clampedGlide > 0) {
+          s.actionDelayTimer = setTimeout(() => {
+            s.actionDelayTimer = null;
+            triggerClickFeedback(s, x, y, button, clickCount, accentColor);
+          }, clampedGlide);
+        } else {
+          triggerClickFeedback(s, x, y, button, clickCount, accentColor);
+        }
+      }
+
+      // Auto-fade cleanly after inactivity so overlay never lingers indefinitely
+      scheduleIdle(s, idleMs);
+
+      return { ok: true, x: s.lastX, y: s.lastY };
+    };
   }
 
-  // Auto-fade cleanly after inactivity so overlay never lingers indefinitely
-  const effectiveIdle = Math.min(Math.max(Number(idleMs) || 8000, 1500), 60000);
-  state.idleTimer = setTimeout(() => {
-    state.root.classList.add("ag-fading");
-    state.fadeTimer = setTimeout(() => {
-      try {
-        state.host.remove();
-      } catch {
-        // ignore
-      }
-      if (window[STATE_KEY] === state) {
-        delete window[STATE_KEY];
-      }
-    }, 220);
-  }, effectiveIdle);
+  return window[DISPATCH_KEY](payload);
+}
 
-  return { ok: true, x: state.lastX, y: state.lastY };
+// Tiny fast-path dispatcher (< 250 bytes) injected once overlay is bootstrapped in a tab
+export function overlayDispatch(payload = {}) {
+  if (typeof window.__agOverlayDispatch !== "function") {
+    return { ok: false, needsBootstrap: true };
+  }
+  return window.__agOverlayDispatch(payload);
 }
 
 export async function overlaySetHidden(hidden = true) {
   const HOST_ID = "__ag_agent_overlay_host__";
+  const STATE_KEY = "__agAgentOverlayState";
   const host = document.getElementById(HOST_ID);
-  if (!host) return { ok: true, existed: false };
+  if (!host) return { ok: true, existed: false, hidden: false };
 
+  const state = window[STATE_KEY];
   if (hidden) {
+    if (state) state.hiddenForScreenshot = true;
     host.style.setProperty("display", "none", "important");
     host.style.setProperty("visibility", "hidden", "important");
-    // Wait two animation frames so compositor paints the hidden state before screenshot capture
-    await new Promise((resolve) =>
-      requestAnimationFrame(() => requestAnimationFrame(resolve))
-    );
-  } else {
-    host.style.removeProperty("display");
-    host.style.removeProperty("visibility");
+
+    // Background / minimized / occluded tabs pause requestAnimationFrame indefinitely.
+    // Force style flush and return immediately so CDP Page.captureScreenshot never hangs.
+    if (document.hidden || document.visibilityState !== "visible") {
+      void host.offsetHeight;
+      return { ok: true, existed: true, hidden: true, fastPath: "hidden_tab" };
+    }
+
+    // On visible tabs, wait up to 2 animation frames, bounded by an 80ms safety cap
+    // in case the window becomes occluded or throttled mid-wait.
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackTimer);
+        resolve();
+      };
+      const fallbackTimer = setTimeout(done, 80);
+      try {
+        requestAnimationFrame(() => {
+          if (settled) return;
+          requestAnimationFrame(done);
+        });
+      } catch {
+        done();
+      }
+    });
+    return { ok: true, existed: true, hidden: true, fastPath: "raf_bounded" };
   }
-  return { ok: true, existed: true, hidden: Boolean(hidden) };
+
+  host.style.removeProperty("display");
+  host.style.removeProperty("visibility");
+  if (state) {
+    state.hiddenForScreenshot = false;
+    if (!state.idleTimer && typeof state.scheduleIdle === "function") {
+      state.scheduleIdle(state.lastIdleMs || 8000);
+    }
+  }
+  return { ok: true, existed: true, hidden: false };
 }
 
 export function overlayClear() {
   const HOST_ID = "__ag_agent_overlay_host__";
   const STATE_KEY = "__agAgentOverlayState";
+  const DISPATCH_KEY = "__agOverlayDispatch";
   const state = window[STATE_KEY];
   if (state) {
     if (state.idleTimer) clearTimeout(state.idleTimer);
     if (state.fadeTimer) clearTimeout(state.fadeTimer);
     if (state.clickTimer) clearTimeout(state.clickTimer);
+    if (state.actionDelayTimer) clearTimeout(state.actionDelayTimer);
+    if (state.rippleTimers) {
+      for (const id of state.rippleTimers) clearTimeout(id);
+      if (typeof state.rippleTimers.clear === "function") state.rippleTimers.clear();
+    }
     delete window[STATE_KEY];
   }
+  delete window[DISPATCH_KEY];
   const host = document.getElementById(HOST_ID);
   if (host) {
     try {

@@ -85,6 +85,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 export class BridgeHub extends DurableObject<Env> {
   private pending = new Map<string, PendingCommand>();
   private authTimers = new WeakMap<WebSocket, ReturnType<typeof setTimeout>>();
+  private consecutiveTimeouts = new WeakMap<WebSocket, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -198,10 +199,13 @@ export class BridgeHub extends DurableObject<Env> {
         browserInfo: active?.attachment.browserInfo ?? null,
         connectedAt: active?.attachment.connectedAt ?? null,
         lastSeen: active?.attachment.lastSeen ?? null,
+        lastSeenAgeMs: active ? Math.max(0, Date.now() - active.attachment.lastSeen) : null,
         pendingCommands: this.pending.size,
       };
 
       if (active && url.searchParams.get("live") === "1") {
+        const probeSocket = active.ws;
+        const hadOtherPending = this.pending.size > 0;
         try {
           const liveRes = await this.sendCommand("get_status", {}, 4000);
           if (liveRes.ok && liveRes.data && typeof liveRes.data === "object") {
@@ -235,7 +239,24 @@ export class BridgeHub extends DurableObject<Env> {
             base.liveError = liveRes.error || "Extension status query failed";
           }
         } catch (err) {
-          base.liveError = err instanceof Error ? err.message : String(err);
+          const msg = err instanceof Error ? err.message : String(err);
+          base.liveError = msg;
+
+          // If the live probe timed out while no other commands were saturating the extension,
+          // and this socket is still the active socket, evict it as a zombie so future commands
+          // fail fast (503) and a half-open extension cleanly reconnects.
+          const current = this.getActiveExtensionSocket();
+          if (!hadOtherPending && current && current.ws === probeSocket && msg.includes("Timed out")) {
+            this.clearAuthTimer(probeSocket);
+            this.rejectPendingForSocket(probeSocket, "Extension failed liveness probe; closing stale socket");
+            try {
+              probeSocket.close(4002, "Liveness probe timeout");
+            } catch {
+              // ignore
+            }
+            base.connected = false;
+            base.evictedStaleSocket = true;
+          }
         }
       }
 
@@ -418,11 +439,13 @@ export class BridgeHub extends DurableObject<Env> {
 
     // Authenticated messages
     if (msg.type === "heartbeat") {
+      this.consecutiveTimeouts.set(ws, 0);
       ws.serializeAttachment({ ...att, lastSeen: Date.now() });
       return;
     }
 
     if (msg.type === "res" && typeof msg.id === "string") {
+      this.consecutiveTimeouts.set(ws, 0);
       ws.serializeAttachment({ ...att, lastSeen: Date.now() });
       const pending = this.pending.get(msg.id);
       if (!pending) return;
@@ -462,6 +485,20 @@ export class BridgeHub extends DurableObject<Env> {
     return new Promise<ExtensionResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if (action !== "wait_for" && action !== "get_status") {
+          const count = (this.consecutiveTimeouts.get(active.ws) || 0) + 1;
+          this.consecutiveTimeouts.set(active.ws, count);
+          const current = this.getActiveExtensionSocket();
+          if (count >= 2 && current && current.ws === active.ws) {
+            this.clearAuthTimer(active.ws);
+            this.rejectPendingForSocket(active.ws, "Extension unresponsive after consecutive timeouts; closing stale socket");
+            try {
+              active.ws.close(4002, "Consecutive command timeouts");
+            } catch {
+              // ignore
+            }
+          }
+        }
         reject(new Error(`Timed out after ${timeoutMs}ms waiting for browser action "${action}"`));
       }, timeoutMs);
 
